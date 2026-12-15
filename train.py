@@ -200,7 +200,9 @@ def main(args_list=None):
             next_p = optax.apply_updates(p, updates)
             return next_p, next_opt_s, loss_val
 
-    t0 = time.time()
+    t0 = None
+    t_prev_log = None
+    prev_log_tokens = tokens_seen
     session_start_tokens = tokens_seen
     history_path = os.path.join(args.save_dir, f"{args.preset}_loss_history.jsonl")
     os.makedirs(args.save_dir, exist_ok=True)
@@ -208,7 +210,7 @@ def main(args_list=None):
 
     try:
         for step in range(start_step, args.total_steps):
-            if args.max_hours is not None and (time.time() - t0) / 3600.0 >= args.max_hours:
+            if args.max_hours is not None and t0 is not None and (time.time() - t0) / 3600.0 >= args.max_hours:
                 print(f"Reached --max_hours={args.max_hours}; saving and exiting.")
                 break
 
@@ -246,9 +248,20 @@ def main(args_list=None):
                 step_ms = 0.0
 
             if need_log:
-                dt = max(1e-3, time.time() - t0)
+                now = time.time()
+                if t0 is None:
+                    # Exclude step=0 XLA compilation from steady-state tok/s
+                    t0 = now
+                    t_prev_log = now
+                    session_start_tokens = tokens_seen
+                    prev_log_tokens = tokens_seen
+                    tps = 0.0
+                else:
+                    dt_inst = max(1e-3, now - (t_prev_log or now))
+                    tps = (tokens_seen - prev_log_tokens) / dt_inst
+                    t_prev_log = now
+                    prev_log_tokens = tokens_seen
                 ppl = math.exp(min(loss_scalar, 20.0))
-                tps = (tokens_seen - session_start_tokens) / dt
                 print(
                     f"step={step:7d} | loss={loss_scalar:.4f} | ppl={ppl:7.2f} | "
                     f"lr={cur_lr:.2e} | tok/s={tps:,.0f} | data={data_ms:.0f}ms | step={step_ms:.0f}ms | tokens={tokens_seen/1e9:.4f}B"
