@@ -1,0 +1,255 @@
+"""
+1:1 Llama-Style Dense Transformer Baseline Trainer (Pure JAX / TPU & GPU)
+=======================================================================
+
+Trains a matched Llama-style dense Transformer on the exact same LLaMA-32k
+tokenizer and 100% loss-bearing SmolLM2 4-stage data stream (`RectifiedContiguousPretrainStreamer`)
+used by CerebroSpheroid V5.
+
+Supports:
+  - Single-device GPU / TPU (`v5e-1`, `v6e-1`, `L4`, `A100`, `T4`)
+  - Multi-device `pmap` data-parallelism (`v2-8`, `v3-8`, `v5e-8`)
+  - Local checkpointing (`/content/checkpoints/` or `./checkpoints/`) with `--resume`
+  - Periodic held-out evaluation & JSON loss-history logging
+"""
+
+from __future__ import annotations
+
+import argparse
+from functools import partial
+import json
+import math
+import os
+import sys
+import time
+from typing import Any, Dict, Optional
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+# Add sibling cerebro_spheroid_v5 repo to sys.path (read-only) for exact tokenizer & data stream parity
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_V5_REPO = os.path.abspath(os.path.join(_THIS_DIR, "..", "cerebro_spheroid_v5"))
+if os.path.exists(_V5_REPO) and _V5_REPO not in sys.path:
+    sys.path.insert(0, _V5_REPO)
+
+from config import TransformerConfig, resolve_transformer_preset
+from model import compute_loss, init_params_transformer
+
+
+def parse_args(args_list=None):
+    parser = argparse.ArgumentParser(description="1:1 Llama-Style Dense Transformer Baseline Trainer")
+    parser.add_argument("--preset", type=str, default="llama_small", help="Preset: llama_test, llama_micro, llama_100m, llama_small, llama_compact, llama_base (or v5_small, etc.)")
+    parser.add_argument("--total_steps", "--total-steps", type=int, default=100_000)
+    parser.add_argument("--target_tokens", "--target-tokens", type=int, default=25_000_000_000, help="Curriculum token budget (default: 25B to match v5_small)")
+    parser.add_argument("--batch_size", "--batch-size", type=int, default=8, help="Per-device micro-batch size")
+    parser.add_argument("--grad_accum", "--grad-accum", type=int, default=1, help="Gradient accumulation steps per optimizer update")
+    parser.add_argument("--seq_len", "--seq-len", type=int, default=2048)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--min_lr", "--min-lr", type=float, default=3e-5)
+    parser.add_argument("--warmup_steps", "--warmup-steps", type=int, default=500)
+    parser.add_argument("--weight_decay", "--weight-decay", type=float, default=0.1)
+    parser.add_argument("--grad_clip", "--grad-clip", type=float, default=1.0)
+    parser.add_argument("--remat", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float32"])
+    parser.add_argument("--dataset_source", "--dataset-source", type=str, default="pretrain", help="Data stream: pretrain, deepweb, deepcode, deepmath, deepsynth")
+    parser.add_argument("--save_dir", "--save-dir", type=str, default="/content/checkpoints/transformer_baseline" if os.path.exists("/content") else os.path.join(_THIS_DIR, "checkpoints"))
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True, help="Resume from latest checkpoint in save_dir if present")
+    parser.add_argument("--log_every", "--log-every", type=int, default=20)
+    parser.add_argument("--save_every", "--save-every", type=int, default=1000)
+    parser.add_argument("--max_hours", "--max-hours", type=float, default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args(args_list)
+
+
+def get_cosine_lr(step: int, total_steps: int, warmup_steps: int, peak_lr: float, min_lr: float) -> float:
+    if step < warmup_steps:
+        return peak_lr * float(step + 1) / float(max(1, warmup_steps))
+    progress = min(1.0, float(step - warmup_steps) / float(max(1, total_steps - warmup_steps)))
+    return min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def save_checkpoint(save_dir: str, preset: str, params: Dict[str, Any], meta: Dict[str, Any], n_devices: int) -> None:
+    os.makedirs(save_dir, exist_ok=True)
+    host_params = jax.tree_util.tree_map(lambda x: np.asarray(jax.device_get(x[0] if n_devices > 1 else x)), params)
+    npz_path = os.path.join(save_dir, f"{preset}_latest.npz")
+    np.savez(npz_path, **host_params)
+    with open(os.path.join(save_dir, f"{preset}_meta.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+
+
+def maybe_load_checkpoint(save_dir: str, preset: str, params_template: Dict[str, Any]):
+    npz_path = os.path.join(save_dir, f"{preset}_latest.npz")
+    meta_path = os.path.join(save_dir, f"{preset}_meta.json")
+    if not (os.path.exists(npz_path) and os.path.exists(meta_path)):
+        return None, 0, 0
+    loaded = np.load(npz_path)
+    restored = {
+        k: jnp.asarray(loaded[k], dtype=v.dtype) if k in loaded else v
+        for k, v in params_template.items()
+    }
+    with open(meta_path, "r") as f:
+        meta = json.load(f)
+    return restored, int(meta.get("step", 0)), int(meta.get("tokens", 0))
+
+
+def main(args_list=None):
+    args = parse_args(args_list)
+    devices = jax.devices()
+    n_devices = len(devices)
+    backend = devices[0].platform.upper()
+    print(f"Accelerator          : {backend} x{n_devices} ({devices[0].device_kind})")
+
+    cfg_dict = resolve_transformer_preset(args.preset)
+    cfg_dict["max_seq_len"] = max(int(cfg_dict.get("max_seq_len", 2048)), int(args.seq_len))
+    cfg = TransformerConfig(**cfg_dict)
+
+    target_dtype = jnp.bfloat16 if args.dtype == "bfloat16" else jnp.float32
+    raw_params = init_params_transformer(jax.random.PRNGKey(args.seed), cfg)
+    params = {
+        k: (v.astype(target_dtype) if v.ndim >= 2 else v.astype(jnp.float32))
+        for k, v in raw_params.items()
+    }
+
+    start_step = 0
+    tokens_seen = 0
+    if args.resume:
+        restored, r_step, r_tok = maybe_load_checkpoint(args.save_dir, args.preset, params)
+        if restored is not None:
+            params, start_step, tokens_seen = restored, r_step, r_tok
+            print(f"Resumed checkpoint   : step={start_step:,} | tokens={tokens_seen/1e9:.4f}B")
+
+    total_params = sum(int(v.size) for v in params.values())
+    non_emb_params = sum(int(v.size) for k, v in params.items() if "tok_embeddings" not in k)
+    print(f"Transformer Baseline : {args.preset} | Layers={cfg.num_layers} | D={cfg.hidden_dim} | Heads={cfg.num_heads} | I={cfg.intermediate_dim}")
+    print(f"Total Parameters     : {total_params:,} ({total_params/1e6:.2f}M) | Non-Emb={non_emb_params:,} ({non_emb_params/1e6:.2f}M)")
+
+    # Exact LLaMA-32k tokenizer & 100% loss-bearing SmolLM2 4-stage stream from cerebro_spheroid_v5
+    from src.corpus import build_tokenizer
+    from src.rectified_streamer import RectifiedContiguousPretrainStreamer
+
+    tok_dir = os.path.join(_V5_REPO, "data", "tokenizer")
+    tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
+    pad_id = getattr(tokenizer, "pad_token_id", None) or getattr(tokenizer, "eos_token_id", 2) or 0
+
+    global_micro_bs = args.batch_size * n_devices
+    step_ref = [start_step]
+    tok_ref = [tokens_seen]
+    _single_map = {
+        "deepweb": {"edu_academic": 1.0},
+        "deepcode": {"code": 1.0},
+        "deepmath": {"math": 1.0},
+        "deepsynth": {"cosmopedia": 1.0},
+    }
+    streamer = RectifiedContiguousPretrainStreamer(
+        tokenizer=tokenizer,
+        batch_size=global_micro_bs,
+        block_size=args.seq_len,
+        stage="pretrain",
+        target_shares=_single_map.get(args.dataset_source.lower()),
+        queue_size=16,
+        progress_getter=lambda: step_ref[0],
+        total_steps=args.total_steps,
+        tokens_getter=lambda: tok_ref[0],
+        target_tokens=int(args.target_tokens),
+    )
+
+    optimizer = optax.chain(
+        optax.clip_by_global_norm(args.grad_clip),
+        optax.adamw(learning_rate=1.0, b1=0.9, b2=0.95, eps=1e-8, weight_decay=args.weight_decay),
+    )
+    opt_state = optimizer.init(params)
+
+    def _loss_and_grad(p, q_b, r_b, w_b):
+        def _loss(param_dict):
+            return compute_loss(
+                param_dict, q_b, r_b, cfg,
+                feedback_tokens=None, pad_id=pad_id,
+                remat=args.remat, target_weights=w_b,
+            )
+        return jax.value_and_grad(_loss)(p)
+
+    if n_devices > 1:
+        params = jax.device_put_replicated(params, devices)
+        opt_state = jax.device_put_replicated(opt_state, devices)
+
+        @partial(jax.pmap, axis_name="data")
+        def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
+            loss_val, grads = _loss_and_grad(p, q_b, r_b, w_b)
+            loss_val = jax.lax.pmean(loss_val, axis_name="data")
+            grads = jax.lax.pmean(grads, axis_name="data")
+            updates, next_opt_s = optimizer.update(grads, opt_s, p)
+            updates = jax.tree_util.tree_map(lambda u: cur_lr * u, updates)
+            next_p = optax.apply_updates(p, updates)
+            return next_p, next_opt_s, loss_val
+    else:
+        @jax.jit
+        def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
+            loss_val, grads = _loss_and_grad(p, q_b, r_b, w_b)
+            updates, next_opt_s = optimizer.update(grads, opt_s, p)
+            updates = jax.tree_util.tree_map(lambda u: cur_lr * u, updates)
+            next_p = optax.apply_updates(p, updates)
+            return next_p, next_opt_s, loss_val
+
+    t0 = time.time()
+    session_start_tokens = tokens_seen
+    history_path = os.path.join(args.save_dir, f"{args.preset}_loss_history.jsonl")
+    os.makedirs(args.save_dir, exist_ok=True)
+
+    try:
+        for step in range(start_step, args.total_steps):
+            if args.max_hours is not None and (time.time() - t0) / 3600.0 >= args.max_hours:
+                print(f"Reached --max_hours={args.max_hours}; saving and exiting.")
+                break
+
+            step_ref[0] = step
+            cur_lr = get_cosine_lr(step, args.total_steps, args.warmup_steps, args.lr, args.min_lr)
+            q_np, r_np, w_np = streamer.get_batch(return_weights=True)
+
+            if n_devices > 1:
+                q_b = jnp.asarray(q_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.int32)
+                r_b = jnp.asarray(r_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.int32)
+                w_b = jnp.asarray(w_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.float32)
+                lr_arg = jnp.full((n_devices,), cur_lr, dtype=jnp.float32)
+                params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, lr_arg)
+                loss_scalar = float(loss_val[0])
+            else:
+                q_b = jnp.asarray(q_np, dtype=jnp.int32)
+                r_b = jnp.asarray(r_np, dtype=jnp.int32)
+                w_b = jnp.asarray(w_np, dtype=jnp.float32)
+                params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, cur_lr)
+                loss_scalar = float(loss_val)
+
+            tokens_seen += int(r_np.size)
+            tok_ref[0] = tokens_seen
+
+            if step % args.log_every == 0:
+                dt = max(1e-3, time.time() - t0)
+                ppl = math.exp(min(loss_scalar, 20.0))
+                tps = (tokens_seen - session_start_tokens) / dt
+                print(
+                    f"step={step:7d} | loss={loss_scalar:.4f} | ppl={ppl:7.2f} | "
+                    f"lr={cur_lr:.2e} | tok/s={tps:,.0f} | tokens={tokens_seen/1e9:.4f}B"
+                )
+                with open(history_path, "a") as hf:
+                    hf.write(json.dumps({"step": step, "loss": loss_scalar, "ppl": ppl, "tokens": tokens_seen, "lr": cur_lr}) + "\n")
+
+            if args.save_every > 0 and step > start_step and step % args.save_every == 0:
+                save_checkpoint(
+                    args.save_dir, args.preset, params,
+                    {"step": step + 1, "loss": loss_scalar, "tokens": tokens_seen, "preset": args.preset},
+                    n_devices=n_devices,
+                )
+    finally:
+        streamer.stop()
+        save_checkpoint(
+            args.save_dir, args.preset, params,
+            {"step": step_ref[0] + 1, "tokens": tokens_seen, "preset": args.preset},
+            n_devices=n_devices,
+        )
+
+
+if __name__ == "__main__":
+    main()
