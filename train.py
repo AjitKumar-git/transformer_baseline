@@ -54,7 +54,7 @@ def parse_args(args_list=None):
     parser.add_argument("--weight_decay", "--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad_clip", "--grad-clip", type=float, default=1.0)
     parser.add_argument("--remat", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--remat_mode", "--remat-mode", type=str, default="attn", choices=["attn", "full", "none"], help="Remat granularity: 'attn' (recompute attention only, fast), 'full' (entire block), 'none'")
+    parser.add_argument("--remat_mode", "--remat-mode", type=str, default="full", choices=["attn", "full", "none"], help="Remat granularity: 'full' (fits 15.75GB TPU v5e-1 at BS=16), 'attn' (recompute attention only, needs >32GB HBM at BS=16), 'none'")
     parser.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float32"])
     parser.add_argument("--dataset_source", "--dataset-source", type=str, default="pretrain", help="Data stream: pretrain, deepweb, deepcode, deepmath, deepsynth")
     parser.add_argument("--save_dir", "--save-dir", type=str, default="/content/checkpoints/transformer_baseline" if os.path.exists("/content") else os.path.join(_THIS_DIR, "checkpoints"))
@@ -373,22 +373,23 @@ def main(args_list=None):
                         )
     finally:
         streamer.stop()
-        final_meta = {"step": step_ref[0] + 1, "loss": last_loss_scalar, "tokens": tokens_seen, "preset": args.preset, "model": cloud_model}
-        sf_final = save_checkpoint(args.save_dir, args.preset, params, final_meta, n_devices=n_devices, slot="latest")
-        if _has_cloud_sync:
-            if sf_final.endswith(".zip"):
-                push_checkpoint_async(
-                    file_path=sf_final,
-                    step=step_ref[0] + 1,
-                    loss=last_loss_scalar,
-                    target_type="latest",
-                    model=cloud_model,
-                    source_node=detect_source_environment(),
-                )
-            if loss_records:
-                push_remote_loss_history_async(model=cloud_model, records=loss_records[-200:])
-            wait_for_in_flight_uploads(timeout=60.0)
-            wait_for_telemetry_uploads(timeout=15.0)
+        if tokens_seen > session_start_tokens:
+            final_meta = {"step": step_ref[0] + 1, "loss": last_loss_scalar, "tokens": tokens_seen, "preset": args.preset, "model": cloud_model}
+            sf_final = save_checkpoint(args.save_dir, args.preset, params, final_meta, n_devices=n_devices, slot="latest")
+            if _has_cloud_sync:
+                if sf_final.endswith(".zip"):
+                    push_checkpoint_async(
+                        file_path=sf_final,
+                        step=step_ref[0] + 1,
+                        loss=last_loss_scalar,
+                        target_type="latest",
+                        model=cloud_model,
+                        source_node=detect_source_environment(),
+                    )
+                if loss_records:
+                    push_remote_loss_history_async(model=cloud_model, records=loss_records[-200:])
+                wait_for_in_flight_uploads(timeout=60.0)
+                wait_for_telemetry_uploads(timeout=15.0)
 
 
 if __name__ == "__main__":

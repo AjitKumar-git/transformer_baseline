@@ -162,14 +162,32 @@ def transformer_hidden(
 
     remat_mode = use_remat if isinstance(use_remat, str) else ("full" if use_remat else "none")
 
+    # Precompute RoPE cos/sin once outside lax.scan across all layers
+    eff_theta = resolve_long_context_rope_theta(max_seq_len, rope_theta)
+    half_dim = d_h // 2
+    inv_freq = 1.0 / (eff_theta ** (jnp.arange(0, half_dim, dtype=jnp.float32) * 2.0 / d_h))
+    positions = jnp.arange(T, dtype=jnp.float32) + jnp.asarray(pos_offset, dtype=jnp.float32)
+    freqs = jnp.outer(positions, inv_freq)
+    rope_cos = jnp.cos(freqs)[None, None, :, :]
+    rope_sin = jnp.sin(freqs)[None, None, :, :]
+
+    def _apply_precomputed_rope(x: jnp.ndarray) -> jnp.ndarray:
+        x_f32 = x.astype(jnp.float32)
+        x1 = x_f32[..., :half_dim]
+        x2 = x_f32[..., half_dim : 2 * half_dim]
+        rot = jnp.concatenate([x1 * rope_cos - x2 * rope_sin, x1 * rope_sin + x2 * rope_cos], axis=-1)
+        if 2 * half_dim < d_h:
+            rot = jnp.concatenate([rot, x_f32[..., 2 * half_dim :]], axis=-1)
+        return rot.astype(x.dtype)
+
     def _layer_block(x: jnp.ndarray, lp: Dict[str, jnp.ndarray]) -> jnp.ndarray:
         h_norm = rms_norm(x, lp["attn_norm"], eps=eps)
         q = jnp.swapaxes(jnp.einsum("btd,hd->bth", h_norm, lp["q_proj"].astype(compute_dtype)).reshape(B, T, H, d_h), 1, 2)
         k = jnp.swapaxes(jnp.einsum("btd,hd->bth", h_norm, lp["k_proj"].astype(compute_dtype)).reshape(B, T, H_kv, d_h), 1, 2)
         v = jnp.swapaxes(jnp.einsum("btd,hd->bth", h_norm, lp["v_proj"].astype(compute_dtype)).reshape(B, T, H_kv, d_h), 1, 2)
 
-        q = apply_rope(q, pos_offset=pos_offset, rope_theta=rope_theta, max_seq_len=max_seq_len)
-        k = apply_rope(k, pos_offset=pos_offset, rope_theta=rope_theta, max_seq_len=max_seq_len)
+        q = _apply_precomputed_rope(q)
+        k = _apply_precomputed_rope(k)
 
         def _attn_fn(qb, kb, vb):
             return _causal_attention(qb, _repeat_kv(kb, n_rep), _repeat_kv(vb, n_rep), is_causal=True)
