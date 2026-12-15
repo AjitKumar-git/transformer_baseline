@@ -158,7 +158,14 @@ def main(args_list=None):
 
     optimizer = optax.chain(
         optax.clip_by_global_norm(args.grad_clip),
-        optax.adamw(learning_rate=1.0, b1=0.9, b2=0.95, eps=1e-8, weight_decay=args.weight_decay),
+        optax.adamw(
+            learning_rate=1.0,
+            b1=0.9,
+            b2=0.95,
+            eps=1e-8,
+            weight_decay=args.weight_decay,
+            mu_dtype=jnp.float32,
+        ),
     )
     opt_state = optimizer.init(params)
 
@@ -197,6 +204,7 @@ def main(args_list=None):
     session_start_tokens = tokens_seen
     history_path = os.path.join(args.save_dir, f"{args.preset}_loss_history.jsonl")
     os.makedirs(args.save_dir, exist_ok=True)
+    last_loss_scalar = 0.0
 
     try:
         for step in range(start_step, args.total_steps):
@@ -206,37 +214,49 @@ def main(args_list=None):
 
             step_ref[0] = step
             cur_lr = get_cosine_lr(step, args.total_steps, args.warmup_steps, args.lr, args.min_lr)
+            t_data0 = time.time()
             q_np, r_np, w_np = streamer.get_batch(return_weights=True)
+            data_ms = (time.time() - t_data0) * 1000.0
 
+            t_step0 = time.time()
             if n_devices > 1:
                 q_b = jnp.asarray(q_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.int32)
                 r_b = jnp.asarray(r_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.int32)
                 w_b = jnp.asarray(w_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.float32)
                 lr_arg = jnp.full((n_devices,), cur_lr, dtype=jnp.float32)
                 params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, lr_arg)
-                loss_scalar = float(loss_val[0])
             else:
                 q_b = jnp.asarray(q_np, dtype=jnp.int32)
                 r_b = jnp.asarray(r_np, dtype=jnp.int32)
                 w_b = jnp.asarray(w_np, dtype=jnp.float32)
                 params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, cur_lr)
-                loss_scalar = float(loss_val)
 
             tokens_seen += int(r_np.size)
             tok_ref[0] = tokens_seen
 
-            if step % args.log_every == 0:
+            # Only block host on device sync at log/save intervals so XLA pipelines async steps
+            need_log = (step % args.log_every == 0)
+            need_save = (args.save_every > 0 and step > start_step and step % args.save_every == 0)
+            if need_log or need_save:
+                loss_scalar = float(loss_val[0] if n_devices > 1 else loss_val)
+                last_loss_scalar = loss_scalar
+                step_ms = (time.time() - t_step0) * 1000.0
+            else:
+                loss_scalar = last_loss_scalar
+                step_ms = 0.0
+
+            if need_log:
                 dt = max(1e-3, time.time() - t0)
                 ppl = math.exp(min(loss_scalar, 20.0))
                 tps = (tokens_seen - session_start_tokens) / dt
                 print(
                     f"step={step:7d} | loss={loss_scalar:.4f} | ppl={ppl:7.2f} | "
-                    f"lr={cur_lr:.2e} | tok/s={tps:,.0f} | tokens={tokens_seen/1e9:.4f}B"
+                    f"lr={cur_lr:.2e} | tok/s={tps:,.0f} | data={data_ms:.0f}ms | step={step_ms:.0f}ms | tokens={tokens_seen/1e9:.4f}B"
                 )
                 with open(history_path, "a") as hf:
                     hf.write(json.dumps({"step": step, "loss": loss_scalar, "ppl": ppl, "tokens": tokens_seen, "lr": cur_lr}) + "\n")
 
-            if args.save_every > 0 and step > start_step and step % args.save_every == 0:
+            if need_save:
                 save_checkpoint(
                     args.save_dir, args.preset, params,
                     {"step": step + 1, "loss": loss_scalar, "tokens": tokens_seen, "preset": args.preset},
