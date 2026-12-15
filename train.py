@@ -54,6 +54,7 @@ def parse_args(args_list=None):
     parser.add_argument("--weight_decay", "--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad_clip", "--grad-clip", type=float, default=1.0)
     parser.add_argument("--remat", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--remat_mode", "--remat-mode", type=str, default="attn", choices=["attn", "full", "none"], help="Remat granularity: 'attn' (recompute attention only, fast), 'full' (entire block), 'none'")
     parser.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float32"])
     parser.add_argument("--dataset_source", "--dataset-source", type=str, default="pretrain", help="Data stream: pretrain, deepweb, deepcode, deepmath, deepsynth")
     parser.add_argument("--save_dir", "--save-dir", type=str, default="/content/checkpoints/transformer_baseline" if os.path.exists("/content") else os.path.join(_THIS_DIR, "checkpoints"))
@@ -206,12 +207,14 @@ def main(args_list=None):
     )
     opt_state = optimizer.init(params)
 
+    eff_remat = args.remat_mode if args.remat else "none"
+
     def _loss_and_grad(p, q_b, r_b, w_b):
         def _loss(param_dict):
             return compute_loss(
                 param_dict, q_b, r_b, cfg,
                 feedback_tokens=None, pad_id=pad_id,
-                remat=args.remat, target_weights=w_b,
+                remat=eff_remat, target_weights=w_b,
             )
         return jax.value_and_grad(_loss)(p)
 
@@ -219,7 +222,7 @@ def main(args_list=None):
         params = jax.device_put_replicated(params, devices)
         opt_state = jax.device_put_replicated(opt_state, devices)
 
-        @partial(jax.pmap, axis_name="data")
+        @partial(jax.pmap, axis_name="data", donate_argnums=(0, 1))
         def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
             loss_val, grads = _loss_and_grad(p, q_b, r_b, w_b)
             loss_val = jax.lax.pmean(loss_val, axis_name="data")
@@ -229,7 +232,7 @@ def main(args_list=None):
             next_p = optax.apply_updates(p, updates)
             return next_p, next_opt_s, loss_val
     else:
-        @jax.jit
+        @partial(jax.jit, donate_argnums=(0, 1))
         def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
             loss_val, grads = _loss_and_grad(p, q_b, r_b, w_b)
             updates, next_opt_s = optimizer.update(grads, opt_s, p)

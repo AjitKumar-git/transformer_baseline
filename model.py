@@ -145,7 +145,7 @@ def transformer_hidden(
     input_ids: jnp.ndarray,
     config: TransformerConfig,
     pos_offset: Union[int, jnp.ndarray] = 0,
-    use_remat: bool = False,
+    use_remat: Union[bool, str] = False,
 ) -> jnp.ndarray:
     """Full causal forward pass returning final hidden states `[B, T, D]`."""
     _, D, _, H, H_kv, _ = _resolve_dims(config)
@@ -160,6 +160,8 @@ def transformer_hidden(
     h = emb_w[jnp.maximum(input_ids, 0)].astype(compute_dtype)
     B, T, _ = h.shape
 
+    remat_mode = use_remat if isinstance(use_remat, str) else ("full" if use_remat else "none")
+
     def _layer_block(x: jnp.ndarray, lp: Dict[str, jnp.ndarray]) -> jnp.ndarray:
         h_norm = rms_norm(x, lp["attn_norm"], eps=eps)
         q = jnp.swapaxes(jnp.einsum("btd,hd->bth", h_norm, lp["q_proj"].astype(compute_dtype)).reshape(B, T, H, d_h), 1, 2)
@@ -169,7 +171,10 @@ def transformer_hidden(
         q = apply_rope(q, pos_offset=pos_offset, rope_theta=rope_theta, max_seq_len=max_seq_len)
         k = apply_rope(k, pos_offset=pos_offset, rope_theta=rope_theta, max_seq_len=max_seq_len)
 
-        attn_out = _causal_attention(q, _repeat_kv(k, n_rep), _repeat_kv(v, n_rep), is_causal=True)
+        def _attn_fn(qb, kb, vb):
+            return _causal_attention(qb, _repeat_kv(kb, n_rep), _repeat_kv(vb, n_rep), is_causal=True)
+
+        attn_out = (jax.checkpoint(_attn_fn) if remat_mode == "attn" else _attn_fn)(q, k, v)
         attn_out = jnp.swapaxes(attn_out, 1, 2).reshape(B, T, H * d_h)
         x = x + jnp.einsum("bth,dh->btd", attn_out, lp["out_proj"].astype(compute_dtype))
 
@@ -179,7 +184,7 @@ def transformer_hidden(
         ffn_hidden = jax.nn.silu(gate.astype(jnp.float32)).astype(compute_dtype) * val
         return x + jnp.einsum("bti,di->btd", ffn_hidden, lp["fc_down"].astype(compute_dtype))
 
-    if use_remat:
+    if remat_mode == "full":
         _layer_block = jax.checkpoint(_layer_block)
 
     xs = {
@@ -288,7 +293,7 @@ def compute_loss(
     feedback_tokens: Optional[jnp.ndarray] = None,
     feedback_is_shifted: bool = True,
     pad_id: int = 0,
-    remat: bool = False,
+    remat: Union[bool, str] = False,
     target_weights: Optional[jnp.ndarray] = None,
 ) -> jnp.ndarray:
     """Computes causal next-token cross-entropy loss matching V5 pretrain & SFT batch formats."""
