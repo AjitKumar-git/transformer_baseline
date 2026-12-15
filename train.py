@@ -95,6 +95,14 @@ def save_checkpoint(
     return sf_path
 
 
+def _to_jnp_dtype(arr: Any, target_dtype: Any) -> jnp.ndarray:
+    if hasattr(arr, "detach"):
+        arr = arr.detach().cpu().float().numpy()
+    elif isinstance(arr, np.ndarray) and arr.dtype == np.dtype("V2"):
+        arr = (arr.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    return jnp.asarray(arr).astype(target_dtype)
+
+
 def maybe_load_checkpoint(save_dir: str, preset: str, params_template: Dict[str, Any]):
     sf_path = os.path.join(save_dir, f"{preset}_latest.safetensors")
     npz_path = os.path.join(save_dir, f"{preset}_latest.npz")
@@ -109,7 +117,7 @@ def maybe_load_checkpoint(save_dir: str, preset: str, params_template: Dict[str,
     else:
         return None, 0, 0
     restored = {
-        k: jnp.asarray(loaded[k], dtype=v.dtype) if k in loaded else v
+        k: _to_jnp_dtype(loaded[k], v.dtype) if k in loaded else v
         for k, v in params_template.items()
     }
     with open(meta_path, "r") as f:
