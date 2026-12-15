@@ -57,6 +57,8 @@ def parse_args(args_list=None):
     parser.add_argument("--dataset_source", "--dataset-source", type=str, default="pretrain", help="Data stream: pretrain, deepweb, deepcode, deepmath, deepsynth")
     parser.add_argument("--save_dir", "--save-dir", type=str, default="/content/checkpoints/transformer_baseline" if os.path.exists("/content") else os.path.join(_THIS_DIR, "checkpoints"))
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True, help="Resume from latest checkpoint in save_dir if present")
+    parser.add_argument("--cloud_sync", "--cloud-sync", action=argparse.BooleanOptionalAction, default=True, help="Upload bare bfloat16 weights and telemetry to bioflo.in")
+    parser.add_argument("--cloud_model", "--cloud-model", type=str, default=None, help="bioflo.in model namespace (defaults to --preset, e.g. llama_small)")
     parser.add_argument("--log_every", "--log-every", type=int, default=20)
     parser.add_argument("--save_every", "--save-every", type=int, default=1000)
     parser.add_argument("--max_hours", "--max-hours", type=float, default=None)
@@ -71,21 +73,41 @@ def get_cosine_lr(step: int, total_steps: int, warmup_steps: int, peak_lr: float
     return min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
-def save_checkpoint(save_dir: str, preset: str, params: Dict[str, Any], meta: Dict[str, Any], n_devices: int) -> None:
+def save_checkpoint(
+    save_dir: str,
+    preset: str,
+    params: Dict[str, Any],
+    meta: Dict[str, Any],
+    n_devices: int,
+    slot: str = "latest",
+) -> str:
     os.makedirs(save_dir, exist_ok=True)
     host_params = jax.tree_util.tree_map(lambda x: np.asarray(jax.device_get(x[0] if n_devices > 1 else x)), params)
-    npz_path = os.path.join(save_dir, f"{preset}_latest.npz")
-    np.savez(npz_path, **host_params)
+    sf_path = os.path.join(save_dir, f"{preset}_{slot}.safetensors")
+    try:
+        from src.jax.checkpoint import save_jax_safetensors
+        empty_buf = (np.zeros((0,), dtype=np.int32), np.zeros((0,), dtype=np.int32))
+        save_jax_safetensors(host_params, empty_buf, sf_path, meta=meta, bare_bf16=True)
+    except Exception:
+        np.savez(os.path.join(save_dir, f"{preset}_{slot}.npz"), **host_params)
     with open(os.path.join(save_dir, f"{preset}_meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
+    return sf_path
 
 
 def maybe_load_checkpoint(save_dir: str, preset: str, params_template: Dict[str, Any]):
+    sf_path = os.path.join(save_dir, f"{preset}_latest.safetensors")
     npz_path = os.path.join(save_dir, f"{preset}_latest.npz")
     meta_path = os.path.join(save_dir, f"{preset}_meta.json")
-    if not (os.path.exists(npz_path) and os.path.exists(meta_path)):
+    if not os.path.exists(meta_path):
         return None, 0, 0
-    loaded = np.load(npz_path)
+    if os.path.exists(sf_path):
+        from src.jax.checkpoint import load_raw_checkpoint_dict
+        loaded = load_raw_checkpoint_dict(sf_path)
+    elif os.path.exists(npz_path):
+        loaded = np.load(npz_path)
+    else:
+        return None, 0, 0
     restored = {
         k: jnp.asarray(loaded[k], dtype=v.dtype) if k in loaded else v
         for k, v in params_template.items()
@@ -207,6 +229,28 @@ def main(args_list=None):
     history_path = os.path.join(args.save_dir, f"{args.preset}_loss_history.jsonl")
     os.makedirs(args.save_dir, exist_ok=True)
     last_loss_scalar = 0.0
+    best_loss = float("inf")
+    cloud_model = args.cloud_model or args.preset
+    run_id = f"{cloud_model}_{int(time.time())}"
+    loss_records = []
+
+    if args.cloud_sync:
+        try:
+            from src.cloud_sync import (
+                detect_source_environment,
+                push_checkpoint_async,
+                push_remote_loss_history_async,
+                push_remote_token_tracker_async,
+                wait_for_in_flight_uploads,
+                wait_for_telemetry_uploads,
+            )
+            _has_cloud_sync = True
+            print(f"Cloud Sync           : Enabled -> bioflo.in (model={cloud_model}, bare bfloat16 weights only)")
+        except Exception as e:
+            _has_cloud_sync = False
+            print(f"Cloud Sync           : Disabled ({e})")
+    else:
+        _has_cloud_sync = False
 
     try:
         for step in range(start_step, args.total_steps):
@@ -266,22 +310,67 @@ def main(args_list=None):
                     f"step={step:7d} | loss={loss_scalar:.4f} | ppl={ppl:7.2f} | "
                     f"lr={cur_lr:.2e} | tok/s={tps:,.0f} | data={data_ms:.0f}ms | step={step_ms:.0f}ms | tokens={tokens_seen/1e9:.4f}B"
                 )
+                rec = {"step": step, "loss": loss_scalar, "ppl": ppl, "tokens": tokens_seen, "lr": cur_lr, "timestamp": now}
+                loss_records.append(rec)
                 with open(history_path, "a") as hf:
-                    hf.write(json.dumps({"step": step, "loss": loss_scalar, "ppl": ppl, "tokens": tokens_seen, "lr": cur_lr}) + "\n")
+                    hf.write(json.dumps(rec) + "\n")
+                if _has_cloud_sync and step > start_step and (step % (args.log_every * 5) == 0):
+                    push_remote_loss_history_async(model=cloud_model, records=loss_records[-200:])
+                    push_remote_token_tracker_async(
+                        model=cloud_model,
+                        cumulative_tokens=tokens_seen,
+                        target_tokens=args.target_tokens,
+                        effective_batch_size=global_micro_bs,
+                        step=step,
+                        loss=loss_scalar,
+                        tok_per_sec=tps,
+                        run_id=run_id,
+                    )
 
             if need_save:
-                save_checkpoint(
-                    args.save_dir, args.preset, params,
-                    {"step": step + 1, "loss": loss_scalar, "tokens": tokens_seen, "preset": args.preset},
-                    n_devices=n_devices,
-                )
+                meta_dict = {"step": step + 1, "loss": loss_scalar, "tokens": tokens_seen, "preset": args.preset, "model": cloud_model}
+                sf_path = save_checkpoint(args.save_dir, args.preset, params, meta_dict, n_devices=n_devices, slot="latest")
+                is_best = loss_scalar < best_loss
+                if is_best:
+                    best_loss = loss_scalar
+                    bf_path = save_checkpoint(args.save_dir, args.preset, params, meta_dict, n_devices=n_devices, slot="best")
+                if _has_cloud_sync and sf_path.endswith(".safetensors"):
+                    src_env = detect_source_environment()
+                    push_checkpoint_async(
+                        file_path=sf_path,
+                        step=step + 1,
+                        loss=loss_scalar,
+                        target_type="latest",
+                        model=cloud_model,
+                        source_node=src_env,
+                    )
+                    if is_best:
+                        push_checkpoint_async(
+                            file_path=bf_path,
+                            step=step + 1,
+                            loss=loss_scalar,
+                            target_type="best",
+                            model=cloud_model,
+                            source_node=src_env,
+                        )
     finally:
         streamer.stop()
-        save_checkpoint(
-            args.save_dir, args.preset, params,
-            {"step": step_ref[0] + 1, "tokens": tokens_seen, "preset": args.preset},
-            n_devices=n_devices,
-        )
+        final_meta = {"step": step_ref[0] + 1, "loss": last_loss_scalar, "tokens": tokens_seen, "preset": args.preset, "model": cloud_model}
+        sf_final = save_checkpoint(args.save_dir, args.preset, params, final_meta, n_devices=n_devices, slot="latest")
+        if _has_cloud_sync:
+            if sf_final.endswith(".safetensors"):
+                push_checkpoint_async(
+                    file_path=sf_final,
+                    step=step_ref[0] + 1,
+                    loss=last_loss_scalar,
+                    target_type="latest",
+                    model=cloud_model,
+                    source_node=detect_source_environment(),
+                )
+            if loss_records:
+                push_remote_loss_history_async(model=cloud_model, records=loss_records[-200:])
+            wait_for_in_flight_uploads(timeout=60.0)
+            wait_for_telemetry_uploads(timeout=15.0)
 
 
 if __name__ == "__main__":
