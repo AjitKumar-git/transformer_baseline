@@ -140,14 +140,14 @@ def _causal_attention(
     return jnp.einsum("bhqk,bhkd->bhqd", probs, v)
 
 
-def transformer_forward(
+def transformer_hidden(
     params: Dict[str, jnp.ndarray],
     input_ids: jnp.ndarray,
     config: TransformerConfig,
     pos_offset: Union[int, jnp.ndarray] = 0,
     use_remat: bool = False,
-) -> Tuple[jnp.ndarray, jnp.ndarray]:
-    """Full causal forward pass returning `(logits, final_hidden)`."""
+) -> jnp.ndarray:
+    """Full causal forward pass returning final hidden states `[B, T, D]`."""
     _, D, _, H, H_kv, _ = _resolve_dims(config)
     d_h = D // H
     n_rep = H // H_kv
@@ -194,7 +194,20 @@ def transformer_forward(
         "fc_down": params["layers.ffn.fc_down.weight"],
     }
     h, _ = lax.scan(lambda c, x: (_layer_block(c, x), None), h, xs)
-    h = rms_norm(h, params["transformer.norm.weight"], eps=eps)
+    return rms_norm(h, params["transformer.norm.weight"], eps=eps)
+
+
+def transformer_forward(
+    params: Dict[str, jnp.ndarray],
+    input_ids: jnp.ndarray,
+    config: TransformerConfig,
+    pos_offset: Union[int, jnp.ndarray] = 0,
+    use_remat: bool = False,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Full causal forward pass returning `(logits, final_hidden)`."""
+    h = transformer_hidden(params, input_ids, config, pos_offset=pos_offset, use_remat=use_remat)
+    emb_w = params["transformer.tok_embeddings.weight"]
+    compute_dtype = emb_w.dtype if emb_w.dtype in (jnp.bfloat16, jnp.float16) else jnp.float32
     head_w = params.get("transformer.lm_head.weight", emb_w).astype(compute_dtype)
     logits = jnp.einsum("btd,vd->btv", h, head_w).astype(jnp.float32)
     return logits, h
@@ -295,7 +308,7 @@ def compute_loss(
 
     if prompt_len == 1:
         input_ids = jnp.where(prev_tokens >= 0, prev_tokens, jnp.maximum(prompts[:, -1:], 0))
-        logits, _ = transformer_forward(params, input_ids, config, pos_offset=0, use_remat=remat)
+        hidden = transformer_hidden(params, input_ids, config, pos_offset=0, use_remat=remat)
     else:
         resp_in = (
             jnp.where(prev_tokens[:, 1:] >= 0, prev_tokens[:, 1:], pad_id)
@@ -303,25 +316,41 @@ def compute_loss(
             else jnp.zeros((B, 0), dtype=prompts.dtype)
         )
         full_in = jnp.concatenate([jnp.maximum(prompts, 0), resp_in], axis=1)
-        full_logits, _ = transformer_forward(params, full_in, config, pos_offset=0, use_remat=remat)
-        logits = full_logits[:, prompt_len - 1 : prompt_len - 1 + target_len, :]
+        full_hidden = transformer_hidden(params, full_in, config, pos_offset=0, use_remat=remat)
+        hidden = full_hidden[:, prompt_len - 1 : prompt_len - 1 + target_len, :]
 
-    logits_f32 = logits.astype(jnp.float32)
-    log_z = jax.nn.logsumexp(logits_f32, axis=-1)
-    target_logits = jnp.take_along_axis(logits_f32, jnp.maximum(targets, 0)[:, :, None], axis=-1)[..., 0]
-    token_ce = log_z - target_logits
-
+    emb_w = params["transformer.tok_embeddings.weight"]
+    compute_dtype = emb_w.dtype if emb_w.dtype in (jnp.bfloat16, jnp.float16) else jnp.float32
+    head_w = params.get("transformer.lm_head.weight", emb_w).astype(compute_dtype)
     valid_mask = (targets >= 0) & (targets != -100)
     weights = (
         jnp.where(valid_mask, target_weights[:, :target_len].astype(jnp.float32), 0.0)
         if target_weights is not None
         else valid_mask.astype(jnp.float32)
     )
+    z_w = float(config.z_loss_weight)
+
+    # Chunked vocab cross-entropy along sequence axis so [B, T, V] logits never materialize in HBM
+    chunk_sz = 256 if target_len >= 256 and target_len % 256 == 0 else target_len
+    n_chunks = target_len // chunk_sz
+    h_chunks = hidden.reshape(B, n_chunks, chunk_sz, hidden.shape[-1]).swapaxes(0, 1)  # [N, B, C, D]
+    t_chunks = jnp.maximum(targets, 0).reshape(B, n_chunks, chunk_sz).swapaxes(0, 1)
+    w_chunks = weights.reshape(B, n_chunks, chunk_sz).swapaxes(0, 1)
+
+    @jax.checkpoint
+    def _vocab_ce_chunk(carry_sum, xs):
+        h_c, t_c, w_c = xs
+        logits_c = jnp.einsum("bcd,vd->bcv", h_c, head_w).astype(jnp.float32)
+        log_z_c = jax.nn.logsumexp(logits_c, axis=-1)
+        tgt_logits_c = jnp.take_along_axis(logits_c, t_c[:, :, None], axis=-1)[..., 0]
+        ce_c = (log_z_c - tgt_logits_c) * w_c
+        if z_w > 0.0:
+            ce_c = ce_c + z_w * jnp.square(log_z_c) * w_c
+        return carry_sum + jnp.sum(ce_c), None
+
+    total_ce, _ = lax.scan(_vocab_ce_chunk, jnp.array(0.0, dtype=jnp.float32), (h_chunks, t_chunks, w_chunks))
     denom = jnp.maximum(jnp.sum(weights), 1.0)
-    loss = jnp.sum(token_ce * weights) / denom
-    if float(config.z_loss_weight) > 0.0:
-        loss = loss + float(config.z_loss_weight) * (jnp.sum(jnp.square(log_z) * weights) / denom)
-    return loss
+    return total_ce / denom
 
 
 def generate(

@@ -22,6 +22,7 @@ import math
 import os
 import sys
 import time
+import zipfile
 from typing import Any, Dict, Optional
 
 import jax
@@ -88,6 +89,12 @@ def save_checkpoint(
         from src.jax.checkpoint import save_jax_safetensors
         empty_buf = (np.zeros((0,), dtype=np.int32), np.zeros((0,), dtype=np.int32))
         save_jax_safetensors(host_params, empty_buf, sf_path, meta=meta, bare_bf16=True)
+        zip_path = sf_path + ".zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(sf_path, arcname=os.path.basename(sf_path))
+        with open(os.path.join(save_dir, f"{preset}_meta.json"), "w") as f:
+            json.dump(meta, f, indent=2)
+        return zip_path
     except Exception:
         np.savez(os.path.join(save_dir, f"{preset}_{slot}.npz"), **host_params)
     with open(os.path.join(save_dir, f"{preset}_meta.json"), "w") as f:
@@ -342,7 +349,7 @@ def main(args_list=None):
                 if is_best:
                     best_loss = loss_scalar
                     bf_path = save_checkpoint(args.save_dir, args.preset, params, meta_dict, n_devices=n_devices, slot="best")
-                if _has_cloud_sync and sf_path.endswith(".safetensors"):
+                if _has_cloud_sync and sf_path.endswith(".zip"):
                     src_env = detect_source_environment()
                     push_checkpoint_async(
                         file_path=sf_path,
@@ -366,7 +373,7 @@ def main(args_list=None):
         final_meta = {"step": step_ref[0] + 1, "loss": last_loss_scalar, "tokens": tokens_seen, "preset": args.preset, "model": cloud_model}
         sf_final = save_checkpoint(args.save_dir, args.preset, params, final_meta, n_devices=n_devices, slot="latest")
         if _has_cloud_sync:
-            if sf_final.endswith(".safetensors"):
+            if sf_final.endswith(".zip"):
                 push_checkpoint_async(
                     file_path=sf_final,
                     step=step_ref[0] + 1,
