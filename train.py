@@ -111,12 +111,72 @@ def _to_jnp_dtype(arr: Any, target_dtype: Any) -> jnp.ndarray:
     return jnp.asarray(arr).astype(target_dtype)
 
 
-def maybe_load_checkpoint(save_dir: str, preset: str, params_template: Dict[str, Any]):
+def _read_safetensors_meta(sf_path: str) -> Dict[str, Any]:
+    try:
+        from safetensors import safe_open
+        with safe_open(sf_path, framework="numpy") as f:
+            return dict(f.metadata() or {})
+    except Exception:
+        return {}
+
+
+def maybe_load_checkpoint(
+    save_dir: str,
+    preset: str,
+    params_template: Dict[str, Any],
+    cloud_model: Optional[str] = None,
+    cloud_sync: bool = False,
+):
     sf_path = os.path.join(save_dir, f"{preset}_latest.safetensors")
     npz_path = os.path.join(save_dir, f"{preset}_latest.npz")
     meta_path = os.path.join(save_dir, f"{preset}_meta.json")
-    if not os.path.exists(meta_path):
-        return None, 0, 0
+
+    local_step = 0
+    local_tokens = 0
+    if os.path.exists(meta_path):
+        with open(meta_path, "r") as f:
+            meta = json.load(f)
+        local_step = int(meta.get("step", 0))
+        local_tokens = int(meta.get("tokens", 0))
+    elif os.path.exists(sf_path):
+        sf_meta = _read_safetensors_meta(sf_path)
+        local_step = int(float(sf_meta.get("step", 0) or 0))
+        local_tokens = int(float(sf_meta.get("tokens", 0) or 0))
+
+    # Check bioflo.in for a newer checkpoint if cloud_sync is enabled
+    if cloud_sync and cloud_model:
+        try:
+            from src.cloud_sync import (
+                check_remote_manifest,
+                fetch_remote_token_tracker,
+                pull_checkpoint,
+                select_highest_step_slot,
+            )
+            manifest = check_remote_manifest(model=cloud_model)
+            slot_model, remote_step, _ = select_highest_step_slot(manifest, cloud_model, target_type="latest")
+            if remote_step > local_step:
+                print(f"🌐 [cloud_sync] Found newer checkpoint on bioflo.in: step={remote_step:,} > local={local_step:,}. Downloading...")
+                zip_dest = os.path.join(save_dir, f"{preset}_latest.safetensors.zip")
+                if pull_checkpoint(zip_dest, target_type="latest", model=slot_model):
+                    if zipfile.is_zipfile(zip_dest):
+                        with zipfile.ZipFile(zip_dest, "r") as zf:
+                            sf_members = [n for n in zf.namelist() if n.endswith(".safetensors")]
+                            if sf_members:
+                                with zf.open(sf_members[0]) as src_f, open(sf_path, "wb") as dst_f:
+                                    dst_f.write(src_f.read())
+                    sf_meta = _read_safetensors_meta(sf_path)
+                    local_step = max(remote_step, int(float(sf_meta.get("step", 0) or 0)))
+                    local_tokens = int(float(sf_meta.get("tokens", 0) or 0))
+                    if local_tokens <= 0:
+                        tracker = fetch_remote_token_tracker(model=cloud_model)
+                        if isinstance(tracker, dict):
+                            local_tokens = int(tracker.get("cumulative_tokens", 0) or 0)
+                    with open(meta_path, "w") as f:
+                        json.dump({"step": local_step, "tokens": local_tokens, "preset": preset, "model": cloud_model}, f, indent=2)
+                    print(f"✓ Restored checkpoint from bioflo.in (step={local_step:,}, tokens={local_tokens/1e9:.4f}B)")
+        except Exception as e:
+            print(f"⚠️ [cloud_sync] Remote resume check failed: {e}")
+
     if os.path.exists(sf_path):
         from src.jax.checkpoint import load_raw_checkpoint_dict
         loaded = load_raw_checkpoint_dict(sf_path)
@@ -124,13 +184,12 @@ def maybe_load_checkpoint(save_dir: str, preset: str, params_template: Dict[str,
         loaded = np.load(npz_path)
     else:
         return None, 0, 0
+
     restored = {
         k: _to_jnp_dtype(loaded[k], v.dtype) if k in loaded else v
         for k, v in params_template.items()
     }
-    with open(meta_path, "r") as f:
-        meta = json.load(f)
-    return restored, int(meta.get("step", 0)), int(meta.get("tokens", 0))
+    return restored, local_step, local_tokens
 
 
 def main(args_list=None):
@@ -153,8 +212,15 @@ def main(args_list=None):
 
     start_step = 0
     tokens_seen = 0
+    cloud_model = args.cloud_model or args.preset
     if args.resume:
-        restored, r_step, r_tok = maybe_load_checkpoint(args.save_dir, args.preset, params)
+        restored, r_step, r_tok = maybe_load_checkpoint(
+            args.save_dir,
+            args.preset,
+            params,
+            cloud_model=cloud_model,
+            cloud_sync=args.cloud_sync,
+        )
         if restored is not None:
             params, start_step, tokens_seen = restored, r_step, r_tok
             print(f"Resumed checkpoint   : step={start_step:,} | tokens={tokens_seen/1e9:.4f}B")
