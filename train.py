@@ -295,8 +295,22 @@ def main(args_list=None):
         return jax.value_and_grad(_loss)(p)
 
     if n_devices > 1:
-        params = jax.device_put_replicated(params, devices)
-        opt_state = jax.device_put_replicated(opt_state, devices)
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec
+        _pmap_mesh = Mesh(np.asarray(devices), ("data",))
+        _pmap_sharding = NamedSharding(_pmap_mesh, PartitionSpec("data"))
+
+        def _replicate_for_pmap(tree):
+            return jax.tree_util.tree_map(
+                lambda x: jax.make_array_from_single_device_arrays(
+                    (n_devices,) + x.shape,
+                    _pmap_sharding,
+                    [jax.device_put(x, d)[None, ...] for d in devices],
+                ),
+                tree,
+            )
+
+        params = _replicate_for_pmap(params)
+        opt_state = _replicate_for_pmap(opt_state)
 
         @partial(jax.pmap, axis_name="data", donate_argnums=(0, 1))
         def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
