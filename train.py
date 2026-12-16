@@ -60,7 +60,7 @@ def parse_args(args_list=None):
     parser.add_argument("--grad_clip", "--grad-clip", type=float, default=1.0)
     parser.add_argument("--remat", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--remat_mode", "--remat-mode", type=str, default="full", choices=["attn", "full", "none"], help="Remat granularity: 'full' (fits 15.75GB TPU v5e-1 at BS=16), 'attn' (recompute attention only, needs >32GB HBM at BS=16), 'none'")
-    parser.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float32"])
+    parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bfloat16", "float16", "float32"], help="Compute dtype ('auto' selects float16 on T4/V100/P100 GPUs and bfloat16 on TPU/Ampere+)")
     parser.add_argument("--dataset_source", "--dataset-source", type=str, default="pretrain", help="Data stream: pretrain, deepweb, deepcode, deepmath, deepsynth")
     _default_save = (
         "/kaggle/working/checkpoints/transformer_baseline"
@@ -94,7 +94,13 @@ def save_checkpoint(
     slot: str = "latest",
 ) -> str:
     os.makedirs(save_dir, exist_ok=True)
-    host_params = jax.tree_util.tree_map(lambda x: np.asarray(jax.device_get(x[0] if n_devices > 1 else x)), params)
+    cpu_dev = jax.devices("cpu")[0]
+    host_params = {}
+    for k, x in params.items():
+        arr = jax.device_get(x[0] if n_devices > 1 else x)
+        if arr.ndim >= 2 and str(arr.dtype) != "bfloat16":
+            arr = jax.device_put(arr, cpu_dev).astype(jnp.bfloat16)
+        host_params[k] = arr
     sf_path = os.path.join(save_dir, f"{preset}_{slot}.safetensors")
     try:
         from src.jax.checkpoint import save_jax_safetensors
@@ -207,13 +213,23 @@ def main(args_list=None):
     devices = jax.devices()
     n_devices = len(devices)
     backend = devices[0].platform.upper()
-    print(f"Accelerator          : {backend} x{n_devices} ({devices[0].device_kind})")
+    dev_kind = str(devices[0].device_kind)
+    print(f"Accelerator          : {backend} x{n_devices} ({dev_kind})")
 
     cfg_dict = resolve_transformer_preset(args.preset)
     cfg_dict["max_seq_len"] = max(int(cfg_dict.get("max_seq_len", 2048)), int(args.seq_len))
     cfg = TransformerConfig(**cfg_dict)
 
-    target_dtype = jnp.bfloat16 if args.dtype == "bfloat16" else jnp.float32
+    if args.dtype == "auto":
+        use_fp16 = backend == "GPU" and any(tag in dev_kind.upper() for tag in ("T4", "V100", "P100", "K80"))
+        target_dtype = jnp.float16 if use_fp16 else jnp.bfloat16
+    elif args.dtype == "float16":
+        target_dtype = jnp.float16
+    elif args.dtype == "bfloat16":
+        target_dtype = jnp.bfloat16
+    else:
+        target_dtype = jnp.float32
+    print(f"Compute Dtype        : {target_dtype}")
     raw_params = init_params_transformer(jax.random.PRNGKey(args.seed), cfg)
     params = {
         k: (v.astype(target_dtype) if v.ndim >= 2 else v.astype(jnp.float32))
@@ -284,15 +300,22 @@ def main(args_list=None):
     opt_state = optimizer.init(params)
 
     eff_remat = args.remat_mode if args.remat else "none"
+    fp16_scale = 256.0 if target_dtype == jnp.float16 else 1.0
 
     def _loss_and_grad(p, q_b, r_b, w_b):
         def _loss(param_dict):
-            return compute_loss(
+            raw_l = compute_loss(
                 param_dict, q_b, r_b, cfg,
                 feedback_tokens=None, pad_id=pad_id,
                 remat=eff_remat, target_weights=w_b,
             )
-        return jax.value_and_grad(_loss)(p)
+            return raw_l * fp16_scale if fp16_scale != 1.0 else raw_l
+        loss_val, grads = jax.value_and_grad(_loss)(p)
+        if fp16_scale != 1.0:
+            inv_s = jnp.asarray(1.0 / fp16_scale, dtype=jnp.float32)
+            loss_val = loss_val * inv_s
+            grads = jax.tree_util.tree_map(lambda g: (g.astype(jnp.float32) * inv_s).astype(g.dtype), grads)
+        return loss_val, grads
 
     if n_devices > 1:
         from jax.sharding import Mesh, NamedSharding, PartitionSpec
