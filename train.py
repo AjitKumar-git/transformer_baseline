@@ -50,7 +50,7 @@ def parse_args(args_list=None):
     parser.add_argument("--preset", type=str, default="llama_small", help="Preset: llama_test, llama_micro, llama_100m, llama_small, llama_compact, llama_base (or v5_small, etc.)")
     parser.add_argument("--total_steps", "--total-steps", type=int, default=100_000)
     parser.add_argument("--target_tokens", "--target-tokens", type=int, default=25_000_000_000, help="Curriculum token budget (default: 25B to match v5_small)")
-    parser.add_argument("--batch_size", "--batch-size", type=int, default=8, help="Per-device micro-batch size")
+    parser.add_argument("--batch_size", "--batch-size", type=int, default=0, help="Per-device micro-batch size (0 = auto: 16 on TPU, 4 on T4/V100 GPU, 8 on Ampere+ GPU)")
     parser.add_argument("--grad_accum", "--grad-accum", type=int, default=1, help="Gradient accumulation steps per optimizer update")
     parser.add_argument("--seq_len", "--seq-len", type=int, default=2048)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -232,7 +232,17 @@ def main(args_list=None):
     # On float16 GPUs (T4/V100), keep float32 master weights and cast to float16 inside _loss
     # so gradients accumulate in float32 without float16 overflow/underflow.
     param_dtype = jnp.float32 if compute_dtype == jnp.float16 else compute_dtype
-    print(f"Compute Dtype        : {compute_dtype} (master={param_dtype})")
+    if int(args.batch_size) <= 0:
+        if backend == "TPU":
+            args.batch_size = 16
+        elif compute_dtype == jnp.float16:
+            args.batch_size = 4
+        else:
+            args.batch_size = 8
+    elif compute_dtype == jnp.float16 and int(args.batch_size) > 4:
+        print(f"⚠️ Capping batch_size from {args.batch_size} -> 4 for {dev_kind} 15GB VRAM")
+        args.batch_size = 4
+    print(f"Compute Dtype        : {compute_dtype} (master={param_dtype}) | Batch/Device={args.batch_size}")
     raw_params = init_params_transformer(jax.random.PRNGKey(args.seed), cfg)
     params = {
         k: (v.astype(param_dtype) if v.ndim >= 2 else v.astype(jnp.float32))
@@ -413,9 +423,6 @@ def main(args_list=None):
                 w_b = jnp.asarray(w_np, dtype=jnp.float32)
                 params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, cur_lr)
 
-            tokens_seen += int(r_np.size)
-            tok_ref[0] = tokens_seen
-
             # Only block host on device sync at log/save intervals so XLA pipelines async steps
             need_log = (step % args.log_every == 0)
             need_save = (args.save_every > 0 and step > start_step and step % args.save_every == 0)
@@ -426,6 +433,9 @@ def main(args_list=None):
             else:
                 loss_scalar = last_loss_scalar
                 step_ms = 0.0
+
+            tokens_seen += int(r_np.size)
+            tok_ref[0] = tokens_seen
 
             if need_log:
                 now = time.time()
