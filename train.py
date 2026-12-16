@@ -32,7 +32,12 @@ import optax
 
 # Add sibling cerebro_spheroid_v5 repo to sys.path (read-only) for exact tokenizer & data stream parity
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_V5_REPO = os.path.abspath(os.path.join(_THIS_DIR, "..", "cerebro_spheroid_v5"))
+_V5_CANDIDATES = [
+    os.path.abspath(os.path.join(_THIS_DIR, "..", "cerebro_spheroid_v5")),
+    "/kaggle/working/cerebro_spheroid_v5",
+    "/content/cerebro_spheroid_v5",
+]
+_V5_REPO = next((p for p in _V5_CANDIDATES if os.path.exists(p)), _V5_CANDIDATES[0])
 if os.path.exists(_V5_REPO) and _V5_REPO not in sys.path:
     sys.path.insert(0, _V5_REPO)
 
@@ -57,7 +62,12 @@ def parse_args(args_list=None):
     parser.add_argument("--remat_mode", "--remat-mode", type=str, default="full", choices=["attn", "full", "none"], help="Remat granularity: 'full' (fits 15.75GB TPU v5e-1 at BS=16), 'attn' (recompute attention only, needs >32GB HBM at BS=16), 'none'")
     parser.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float32"])
     parser.add_argument("--dataset_source", "--dataset-source", type=str, default="pretrain", help="Data stream: pretrain, deepweb, deepcode, deepmath, deepsynth")
-    parser.add_argument("--save_dir", "--save-dir", type=str, default="/content/checkpoints/transformer_baseline" if os.path.exists("/content") else os.path.join(_THIS_DIR, "checkpoints"))
+    _default_save = (
+        "/kaggle/working/checkpoints/transformer_baseline"
+        if os.path.exists("/kaggle/working")
+        else ("/content/checkpoints/transformer_baseline" if os.path.exists("/content") else os.path.join(_THIS_DIR, "checkpoints"))
+    )
+    parser.add_argument("--save_dir", "--save-dir", type=str, default=_default_save)
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True, help="Resume from latest checkpoint in save_dir if present")
     parser.add_argument("--cloud_sync", "--cloud-sync", action=argparse.BooleanOptionalAction, default=True, help="Upload bare bfloat16 weights and telemetry to bioflo.in")
     parser.add_argument("--cloud_model", "--cloud-model", type=str, default=None, help="bioflo.in model namespace (defaults to --preset, e.g. llama_small)")
