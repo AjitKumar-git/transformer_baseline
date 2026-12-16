@@ -222,17 +222,20 @@ def main(args_list=None):
 
     if args.dtype == "auto":
         use_fp16 = backend == "GPU" and any(tag in dev_kind.upper() for tag in ("T4", "V100", "P100", "K80"))
-        target_dtype = jnp.float16 if use_fp16 else jnp.bfloat16
+        compute_dtype = jnp.float16 if use_fp16 else jnp.bfloat16
     elif args.dtype == "float16":
-        target_dtype = jnp.float16
+        compute_dtype = jnp.float16
     elif args.dtype == "bfloat16":
-        target_dtype = jnp.bfloat16
+        compute_dtype = jnp.bfloat16
     else:
-        target_dtype = jnp.float32
-    print(f"Compute Dtype        : {target_dtype}")
+        compute_dtype = jnp.float32
+    # On float16 GPUs (T4/V100), keep float32 master weights and cast to float16 inside _loss
+    # so gradients accumulate in float32 without float16 overflow/underflow.
+    param_dtype = jnp.float32 if compute_dtype == jnp.float16 else compute_dtype
+    print(f"Compute Dtype        : {compute_dtype} (master={param_dtype})")
     raw_params = init_params_transformer(jax.random.PRNGKey(args.seed), cfg)
     params = {
-        k: (v.astype(target_dtype) if v.ndim >= 2 else v.astype(jnp.float32))
+        k: (v.astype(param_dtype) if v.ndim >= 2 else v.astype(jnp.float32))
         for k, v in raw_params.items()
     }
 
@@ -300,22 +303,30 @@ def main(args_list=None):
     opt_state = optimizer.init(params)
 
     eff_remat = args.remat_mode if args.remat else "none"
-    fp16_scale = 256.0 if target_dtype == jnp.float16 else 1.0
 
     def _loss_and_grad(p, q_b, r_b, w_b):
         def _loss(param_dict):
-            raw_l = compute_loss(
+            if compute_dtype != param_dtype:
+                param_dict = {
+                    k: (v.astype(compute_dtype) if v.ndim >= 2 else v)
+                    for k, v in param_dict.items()
+                }
+            return compute_loss(
                 param_dict, q_b, r_b, cfg,
                 feedback_tokens=None, pad_id=pad_id,
                 remat=eff_remat, target_weights=w_b,
             )
-            return raw_l * fp16_scale if fp16_scale != 1.0 else raw_l
-        loss_val, grads = jax.value_and_grad(_loss)(p)
-        if fp16_scale != 1.0:
-            inv_s = jnp.asarray(1.0 / fp16_scale, dtype=jnp.float32)
-            loss_val = loss_val * inv_s
-            grads = jax.tree_util.tree_map(lambda g: (g.astype(jnp.float32) * inv_s).astype(g.dtype), grads)
-        return loss_val, grads
+        return jax.value_and_grad(_loss)(p)
+
+    def _safe_opt_step(p, opt_s, grads, loss_val, cur_lr):
+        g_norm = optax.global_norm(grads)
+        is_valid = jnp.isfinite(loss_val) & jnp.isfinite(g_norm)
+        updates, next_opt_s = optimizer.update(grads, opt_s, p)
+        updates = jax.tree_util.tree_map(lambda u: cur_lr * u, updates)
+        cand_p = optax.apply_updates(p, updates)
+        safe_p = jax.tree_util.tree_map(lambda np_, op_: jnp.where(is_valid, np_, op_), cand_p, p)
+        safe_opt_s = jax.tree_util.tree_map(lambda ns_, os_: jnp.where(is_valid, ns_, os_), next_opt_s, opt_s)
+        return safe_p, safe_opt_s, loss_val
 
     if n_devices > 1:
         from jax.sharding import Mesh, NamedSharding, PartitionSpec
@@ -340,18 +351,12 @@ def main(args_list=None):
             loss_val, grads = _loss_and_grad(p, q_b, r_b, w_b)
             loss_val = jax.lax.pmean(loss_val, axis_name="data")
             grads = jax.lax.pmean(grads, axis_name="data")
-            updates, next_opt_s = optimizer.update(grads, opt_s, p)
-            updates = jax.tree_util.tree_map(lambda u: cur_lr * u, updates)
-            next_p = optax.apply_updates(p, updates)
-            return next_p, next_opt_s, loss_val
+            return _safe_opt_step(p, opt_s, grads, loss_val, cur_lr)
     else:
         @partial(jax.jit, donate_argnums=(0, 1))
         def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
             loss_val, grads = _loss_and_grad(p, q_b, r_b, w_b)
-            updates, next_opt_s = optimizer.update(grads, opt_s, p)
-            updates = jax.tree_util.tree_map(lambda u: cur_lr * u, updates)
-            next_p = optax.apply_updates(p, updates)
-            return next_p, next_opt_s, loss_val
+            return _safe_opt_step(p, opt_s, grads, loss_val, cur_lr)
 
     t0 = None
     t_prev_log = None
