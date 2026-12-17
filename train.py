@@ -50,8 +50,9 @@ def parse_args(args_list=None):
     parser.add_argument("--preset", type=str, default="llama_small", help="Preset: llama_test, llama_micro, llama_100m, llama_small, llama_compact, llama_base (or v5_small, etc.)")
     parser.add_argument("--total_steps", "--total-steps", type=int, default=100_000)
     parser.add_argument("--target_tokens", "--target-tokens", type=int, default=25_000_000_000, help="Curriculum token budget (default: 25B to match v5_small)")
+    parser.add_argument("--global_batch_size", "--global-batch-size", type=int, default=64, help="Target global batch size across all devices + grad_accum (default: 64)")
     parser.add_argument("--batch_size", "--batch-size", type=int, default=0, help="Per-device micro-batch size (0 = auto: 16 on TPU, 4 on T4/V100 GPU, 8 on Ampere+ GPU)")
-    parser.add_argument("--grad_accum", "--grad-accum", type=int, default=1, help="Gradient accumulation steps per optimizer update")
+    parser.add_argument("--grad_accum", "--grad-accum", type=int, default=0, help="Gradient accumulation steps per optimizer update (0 = auto from global_batch_size)")
     parser.add_argument("--seq_len", "--seq-len", type=int, default=2048)
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--min_lr", "--min-lr", type=float, default=1.5e-5)
@@ -240,9 +241,13 @@ def main(args_list=None):
         else:
             args.batch_size = 8
     elif compute_dtype == jnp.float16 and int(args.batch_size) > 4:
-        print(f"⚠️ Capping batch_size from {args.batch_size} -> 4 for {dev_kind} 15GB VRAM")
+        print(f"⚠️ Capping micro batch_size from {args.batch_size} -> 4 for {dev_kind} 15GB VRAM")
         args.batch_size = 4
-    print(f"Compute Dtype        : {compute_dtype} (master={param_dtype}) | Batch/Device={args.batch_size}")
+    if int(args.grad_accum) <= 0:
+        per_step_global = max(1, args.batch_size * n_devices)
+        args.grad_accum = max(1, (int(args.global_batch_size) + per_step_global - 1) // per_step_global)
+    eff_global_bs = args.batch_size * n_devices * args.grad_accum
+    print(f"Compute Dtype        : {compute_dtype} (master={param_dtype}) | MicroBatch/Dev={args.batch_size} | GradAccum={args.grad_accum} | GlobalBatch={eff_global_bs}")
     raw_params = init_params_transformer(jax.random.PRNGKey(args.seed), cfg)
     params = {
         k: (v.astype(param_dtype) if v.ndim >= 2 else v.astype(jnp.float32))
@@ -328,6 +333,25 @@ def main(args_list=None):
             )
         return jax.value_and_grad(_loss)(p)
 
+    def _accum_loss_and_grad(p, q_acc, r_acc, w_acc):
+        """Accumulates loss and gradients over `grad_accum` micro-batches `[G, micro_bs, T]`."""
+        init_grads = jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=jnp.float32), p)
+        init_loss = jnp.array(0.0, dtype=jnp.float32)
+
+        def _micro_step(carry, xs):
+            l_acc, g_acc = carry
+            q_m, r_m, w_m = xs
+            l_m, g_m = _loss_and_grad(p, q_m, r_m, w_m)
+            next_l = l_acc + l_m.astype(jnp.float32)
+            next_g = jax.tree_util.tree_map(lambda a, b: a + b.astype(jnp.float32), g_acc, g_m)
+            return (next_l, next_g), None
+
+        (total_l, total_g), _ = lax.scan(_micro_step, (init_loss, init_grads), (q_acc, r_acc, w_acc))
+        inv_g = jnp.asarray(1.0 / float(args.grad_accum), dtype=jnp.float32)
+        mean_l = total_l * inv_g
+        mean_g = jax.tree_util.tree_map(lambda g, pv: (g * inv_g).astype(pv.dtype), total_g, p)
+        return mean_l, mean_g
+
     def _safe_opt_step(p, opt_s, grads, loss_val, cur_lr):
         g_norm = optax.global_norm(grads)
         is_valid = jnp.isfinite(loss_val) & jnp.isfinite(g_norm)
@@ -358,14 +382,14 @@ def main(args_list=None):
 
         @partial(jax.pmap, axis_name="data", donate_argnums=(0, 1))
         def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
-            loss_val, grads = _loss_and_grad(p, q_b, r_b, w_b)
+            loss_val, grads = _accum_loss_and_grad(p, q_b, r_b, w_b)
             loss_val = jax.lax.pmean(loss_val, axis_name="data")
             grads = jax.lax.pmean(grads, axis_name="data")
             return _safe_opt_step(p, opt_s, grads, loss_val, cur_lr)
     else:
         @partial(jax.jit, donate_argnums=(0, 1))
         def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
-            loss_val, grads = _loss_and_grad(p, q_b, r_b, w_b)
+            loss_val, grads = _accum_loss_and_grad(p, q_b, r_b, w_b)
             return _safe_opt_step(p, opt_s, grads, loss_val, cur_lr)
 
     t0 = None
@@ -407,14 +431,25 @@ def main(args_list=None):
             step_ref[0] = step
             cur_lr = get_cosine_lr(step, args.total_steps, args.warmup_steps, args.lr, args.min_lr)
             t_data0 = time.time()
-            q_np, r_np, w_np = streamer.get_batch(return_weights=True)
+            q_list, r_list, w_list = [], [], []
+            step_tokens = 0
+            for _ in range(args.grad_accum):
+                q_m, r_m, w_m = streamer.get_batch(return_weights=True)
+                q_list.append(q_m)
+                r_list.append(r_m)
+                w_list.append(w_m)
+                step_tokens += int(r_m.size)
+            q_np = np.stack(q_list, axis=0)  # [G, global_micro_bs, T]
+            r_np = np.stack(r_list, axis=0)
+            w_np = np.stack(w_list, axis=0)
             data_ms = (time.time() - t_data0) * 1000.0
 
             t_step0 = time.time()
             if n_devices > 1:
-                q_b = jnp.asarray(q_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.int32)
-                r_b = jnp.asarray(r_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.int32)
-                w_b = jnp.asarray(w_np.reshape(n_devices, args.batch_size, -1), dtype=jnp.float32)
+                # [G, n_devices, micro_bs, T] -> [n_devices, G, micro_bs, T]
+                q_b = jnp.asarray(q_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1), dtype=jnp.int32)
+                r_b = jnp.asarray(r_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1), dtype=jnp.int32)
+                w_b = jnp.asarray(w_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1), dtype=jnp.float32)
                 lr_arg = jnp.full((n_devices,), cur_lr, dtype=jnp.float32)
                 params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, lr_arg)
             else:
@@ -434,7 +469,7 @@ def main(args_list=None):
                 loss_scalar = last_loss_scalar
                 step_ms = 0.0
 
-            tokens_seen += int(r_np.size)
+            tokens_seen += step_tokens
             tok_ref[0] = tokens_seen
 
             if need_log:
@@ -466,7 +501,7 @@ def main(args_list=None):
                         model=cloud_model,
                         cumulative_tokens=tokens_seen,
                         target_tokens=args.target_tokens,
-                        effective_batch_size=global_micro_bs,
+                        effective_batch_size=eff_global_bs,
                         step=step,
                         loss=loss_scalar,
                         tok_per_sec=tps,
