@@ -40,7 +40,7 @@ class TransformerConfig:
     rope_theta: float = 500000.0
     rms_norm_eps: float = 1e-6
     use_tied_embeddings: bool = True
-    z_loss_weight: float = 0.0
+    z_loss_weight: float = 1e-4
 
 
 TRANSFORMER_PRESETS: Dict[str, Dict[str, Any]] = {
