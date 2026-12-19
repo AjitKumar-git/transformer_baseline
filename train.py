@@ -45,7 +45,11 @@ try:
         if _rdv_spec and _rdv_spec.loader:
             _rdv_mod = _imp_util.module_from_spec(_rdv_spec)
             _rdv_spec.loader.exec_module(_rdv_mod)
-            _rdv_mod.configure_multidevice_nccl_env(verbose=False)
+            _nccl_info = _rdv_mod.configure_multidevice_nccl_env(verbose=False)
+            if _nccl_info.get("is_pcie_t4_cluster") or (
+                _nccl_info.get("gpu_count", 0) >= 2 and not _nccl_info.get("has_nvlink", False)
+            ):
+                os.environ.setdefault("NCCL_SHM_DISABLE", "1")
 except Exception:
     pass
 
@@ -112,7 +116,7 @@ def save_checkpoint(
     cpu_dev = jax.devices("cpu")[0]
     host_params = {}
     for k, x in params.items():
-        arr = jax.device_get(x[0] if n_devices > 1 else x)
+        arr = jax.device_get(x)
         if arr.ndim >= 2 and str(arr.dtype) != "bfloat16":
             arr = jax.device_put(arr, cpu_dev).astype(jnp.bfloat16)
         host_params[k] = arr
@@ -228,10 +232,12 @@ def main(args_list=None):
     devices = jax.devices()
     if len(devices) > 1:
         try:
+            from jax.sharding import Mesh
             from src.jax.rendezvous import acquire_multidevice_clique_or_fallback
             rdv = acquire_multidevice_clique_or_fallback(
                 devices,
-                requested_mode="pmap",
+                requested_mode="spmd",
+                mesh_factory=lambda devs: Mesh(np.asarray(list(devs)), ("data",)),
                 allow_single_device_fallback=True,
                 verbose=True,
             )
@@ -389,29 +395,33 @@ def main(args_list=None):
         return safe_p, safe_opt_s, loss_val
 
     if n_devices > 1:
-        from jax.sharding import Mesh, NamedSharding, PartitionSpec
-        _pmap_mesh = Mesh(np.asarray(devices), ("data",))
-        _pmap_sharding = NamedSharding(_pmap_mesh, PartitionSpec("data"))
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        try:
+            from jax import shard_map as _shard_map
+        except ImportError:
+            from jax.experimental.shard_map import shard_map as _shard_map
 
-        def _replicate_for_pmap(tree):
-            return jax.tree_util.tree_map(
-                lambda x: jax.make_array_from_single_device_arrays(
-                    (n_devices,) + x.shape,
-                    _pmap_sharding,
-                    [jax.device_put(x, d)[None, ...] for d in devices],
-                ),
-                tree,
-            )
+        _spmd_mesh = Mesh(np.asarray(devices), ("data",))
+        _rep_sharding = NamedSharding(_spmd_mesh, P())
+        _dp_sharding = NamedSharding(_spmd_mesh, P("data"))
+        params = jax.device_put(params, _rep_sharding)
+        opt_state = jax.device_put(opt_state, _rep_sharding)
 
-        params = _replicate_for_pmap(params)
-        opt_state = _replicate_for_pmap(opt_state)
-
-        @partial(jax.pmap, axis_name="data", donate_argnums=(0, 1))
+        @partial(jax.jit, donate_argnums=(0, 1))
         def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
-            loss_val, grads = _accum_loss_and_grad(p, q_b, r_b, w_b)
-            loss_val = jax.lax.pmean(loss_val, axis_name="data")
-            grads = jax.lax.pmean(grads, axis_name="data")
-            return _safe_opt_step(p, opt_s, grads, loss_val, cur_lr)
+            def _local_step(p_loc, opt_loc, q_loc, r_loc, w_loc, lr_loc):
+                loss_val, grads = _accum_loss_and_grad(p_loc, q_loc[0], r_loc[0], w_loc[0])
+                loss_val = jax.lax.pmean(loss_val, axis_name="data")
+                grads = jax.lax.pmean(grads, axis_name="data")
+                return _safe_opt_step(p_loc, opt_loc, grads, loss_val, lr_loc)
+
+            return _shard_map(
+                _local_step,
+                mesh=_spmd_mesh,
+                in_specs=(P(), P(), P("data"), P("data"), P("data"), P()),
+                out_specs=(P(), P(), P()),
+                check_vma=False,
+            )(p, opt_s, q_b, r_b, w_b, cur_lr)
     else:
         @partial(jax.jit, donate_argnums=(0, 1))
         def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
@@ -472,11 +482,11 @@ def main(args_list=None):
 
             t_step0 = time.time()
             if n_devices > 1:
-                # [G, n_devices, micro_bs, T] -> [n_devices, G, micro_bs, T]
-                q_b = jnp.asarray(q_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1), dtype=jnp.int32)
-                r_b = jnp.asarray(r_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1), dtype=jnp.int32)
-                w_b = jnp.asarray(w_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1), dtype=jnp.float32)
-                lr_arg = jnp.full((n_devices,), cur_lr, dtype=jnp.float32)
+                # [G, n_devices, micro_bs, T] -> [n_devices, G, micro_bs, T] sharded on "data"
+                q_b = jax.device_put(q_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1).astype(np.int32), _dp_sharding)
+                r_b = jax.device_put(r_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1).astype(np.int32), _dp_sharding)
+                w_b = jax.device_put(w_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1).astype(np.float32), _dp_sharding)
+                lr_arg = jax.device_put(jnp.asarray(cur_lr, dtype=jnp.float32), _rep_sharding)
                 params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, lr_arg)
             else:
                 q_b = jnp.asarray(q_np, dtype=jnp.int32)
@@ -488,7 +498,7 @@ def main(args_list=None):
             need_log = (step % args.log_every == 0)
             need_save = (args.save_every > 0 and step > start_step and step % args.save_every == 0)
             if need_log or need_save:
-                loss_scalar = float(loss_val[0] if n_devices > 1 else loss_val)
+                loss_scalar = float(loss_val)
                 last_loss_scalar = loss_scalar
                 step_ms = (time.time() - t_step0) * 1000.0
             else:
