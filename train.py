@@ -20,6 +20,7 @@ from functools import partial
 import json
 import math
 import os
+import shutil
 import sys
 import time
 import zipfile
@@ -574,8 +575,10 @@ def main(args_list=None):
                 if _has_cloud_sync and sf_path.endswith(".zip"):
                     src_env = detect_source_environment()
                     if not is_upload_in_flight(model=cloud_model, target_type="latest"):
+                        up_latest = sf_path.replace(".safetensors.zip", f".step{step + 1}.upload.safetensors.zip")
+                        shutil.copy2(sf_path, up_latest)
                         push_checkpoint_async(
-                            file_path=sf_path,
+                            file_path=up_latest,
                             step=step + 1,
                             loss=loss_scalar,
                             target_type="latest",
@@ -583,8 +586,10 @@ def main(args_list=None):
                             source_node=src_env,
                         )
                     if is_best and not is_upload_in_flight(model=cloud_model, target_type="best"):
+                        up_best = bf_path.replace(".safetensors.zip", f".step{step + 1}.upload.safetensors.zip")
+                        shutil.copy2(bf_path, up_best)
                         push_checkpoint_async(
-                            file_path=bf_path,
+                            file_path=up_best,
                             step=step + 1,
                             loss=loss_scalar,
                             target_type="best",
