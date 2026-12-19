@@ -189,17 +189,25 @@ def maybe_load_checkpoint(
                 select_highest_step_slot,
             )
             manifest = check_remote_manifest(model=cloud_model)
-            slot_model, remote_step, _ = select_highest_step_slot(manifest, cloud_model, target_type="latest")
-            if remote_step > local_step:
-                print(f"🌐 [cloud_sync] Found newer checkpoint on bioflo.in: step={remote_step:,} > local={local_step:,}. Downloading...")
+            candidates = []
+            for t_type in ("latest", "best"):
+                s_mod, r_step, _ = select_highest_step_slot(manifest, cloud_model, target_type=t_type)
+                if r_step > local_step:
+                    candidates.append((r_step, t_type, s_mod))
+            candidates.sort(reverse=True)
+            for remote_step, t_type, slot_model in candidates:
+                print(f"🌐 [cloud_sync] Found newer '{t_type}' checkpoint on bioflo.in: step={remote_step:,} > local={local_step:,}. Downloading...")
                 zip_dest = os.path.join(save_dir, f"{preset}_latest.safetensors.zip")
-                if pull_checkpoint(zip_dest, target_type="latest", model=slot_model):
-                    if zipfile.is_zipfile(zip_dest):
-                        with zipfile.ZipFile(zip_dest, "r") as zf:
-                            sf_members = [n for n in zf.namelist() if n.endswith(".safetensors")]
-                            if sf_members:
-                                with zf.open(sf_members[0]) as src_f, open(sf_path, "wb") as dst_f:
-                                    dst_f.write(src_f.read())
+                pulled = pull_checkpoint(zip_dest, target_type=t_type, model=slot_model)
+                if not pulled:
+                    print(f"⚠️ [cloud_sync] Retrying '{t_type}' download with num_workers=1...")
+                    pulled = pull_checkpoint(zip_dest, target_type=t_type, model=slot_model, num_workers=1)
+                if pulled and zipfile.is_zipfile(zip_dest):
+                    with zipfile.ZipFile(zip_dest, "r") as zf:
+                        sf_members = [n for n in zf.namelist() if n.endswith(".safetensors")]
+                        if sf_members:
+                            with zf.open(sf_members[0]) as src_f, open(sf_path, "wb") as dst_f:
+                                dst_f.write(src_f.read())
                     sf_meta = _read_safetensors_meta(sf_path)
                     local_step = max(remote_step, int(float(sf_meta.get("step", 0) or 0)))
                     local_tokens = int(float(sf_meta.get("tokens", 0) or 0))
@@ -207,9 +215,10 @@ def maybe_load_checkpoint(
                         tracker = fetch_remote_token_tracker(model=cloud_model)
                         if isinstance(tracker, dict):
                             local_tokens = int(tracker.get("cumulative_tokens", 0) or 0)
-                    with open(meta_path, "w") as f:
+                    with open(meta_dest := meta_path, "w") as f:
                         json.dump({"step": local_step, "tokens": local_tokens, "preset": preset, "model": cloud_model}, f, indent=2)
-                    print(f"✓ Restored checkpoint from bioflo.in (step={local_step:,}, tokens={local_tokens/1e9:.4f}B)")
+                    print(f"✓ Restored '{t_type}' checkpoint from bioflo.in (step={local_step:,}, tokens={local_tokens/1e9:.4f}B)")
+                    break
         except Exception as e:
             print(f"⚠️ [cloud_sync] Remote resume check failed: {e}")
 
