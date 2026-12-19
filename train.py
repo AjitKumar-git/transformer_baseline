@@ -90,6 +90,7 @@ def parse_args(args_list=None):
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True, help="Resume from latest checkpoint in save_dir if present")
     parser.add_argument("--cloud_sync", "--cloud-sync", action=argparse.BooleanOptionalAction, default=True, help="Upload bare bfloat16 weights and telemetry to bioflo.in")
     parser.add_argument("--cloud_model", "--cloud-model", type=str, default=None, help="bioflo.in model namespace (defaults to --preset, e.g. llama_small)")
+    parser.add_argument("--cloud_save_minutes", "--cloud-save-minutes", type=float, default=5.0, help="Minutes between periodic checkpoint + telemetry uploads to bioflo.in (default: 5.0; 0 disables time-based trigger)")
     parser.add_argument("--log_every", "--log-every", type=int, default=20)
     parser.add_argument("--save_every", "--save-every", type=int, default=5000)
     parser.add_argument("--max_hours", "--max-hours", type=float, default=None)
@@ -439,11 +440,14 @@ def main(args_list=None):
     cloud_model = args.cloud_model or args.preset
     run_id = f"{cloud_model}_{int(time.time())}"
     loss_records = []
+    last_cloud_save_time = time.time()
+    cloud_save_interval_sec = max(0.0, float(args.cloud_save_minutes) * 60.0)
 
     if args.cloud_sync:
         try:
             from src.cloud_sync import (
                 detect_source_environment,
+                is_upload_in_flight,
                 push_checkpoint_async,
                 push_remote_loss_history_async,
                 push_remote_token_tracker_async,
@@ -451,7 +455,7 @@ def main(args_list=None):
                 wait_for_telemetry_uploads,
             )
             _has_cloud_sync = True
-            print(f"Cloud Sync           : Enabled -> bioflo.in (model={cloud_model}, bare bfloat16 weights only)")
+            print(f"Cloud Sync           : Enabled -> bioflo.in (model={cloud_model}, every {args.cloud_save_minutes:.1f} min, bare bfloat16 weights only)")
         except Exception as e:
             _has_cloud_sync = False
             print(f"Cloud Sync           : Disabled ({e})")
@@ -495,8 +499,14 @@ def main(args_list=None):
                 params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, cur_lr)
 
             # Only block host on device sync at log/save intervals so XLA pipelines async steps
+            now_chk = time.time()
+            time_due = (
+                cloud_save_interval_sec > 0.0
+                and step > start_step
+                and (now_chk - last_cloud_save_time) >= cloud_save_interval_sec
+            )
             need_log = (step % args.log_every == 0)
-            need_save = (args.save_every > 0 and step > start_step and step % args.save_every == 0)
+            need_save = time_due or (args.save_every > 0 and step > start_step and step % args.save_every == 0)
             if need_log or need_save:
                 loss_scalar = float(loss_val)
                 last_loss_scalar = loss_scalar
@@ -545,6 +555,7 @@ def main(args_list=None):
                     )
 
             if need_save:
+                last_cloud_save_time = time.time()
                 meta_dict = {"step": step + 1, "loss": loss_scalar, "tokens": tokens_seen, "preset": args.preset, "model": cloud_model}
                 sf_path = save_checkpoint(args.save_dir, args.preset, params, meta_dict, n_devices=n_devices, slot="latest")
                 is_best = loss_scalar < best_loss
@@ -553,15 +564,16 @@ def main(args_list=None):
                     bf_path = save_checkpoint(args.save_dir, args.preset, params, meta_dict, n_devices=n_devices, slot="best")
                 if _has_cloud_sync and sf_path.endswith(".zip"):
                     src_env = detect_source_environment()
-                    push_checkpoint_async(
-                        file_path=sf_path,
-                        step=step + 1,
-                        loss=loss_scalar,
-                        target_type="latest",
-                        model=cloud_model,
-                        source_node=src_env,
-                    )
-                    if is_best:
+                    if not is_upload_in_flight(model=cloud_model, target_type="latest"):
+                        push_checkpoint_async(
+                            file_path=sf_path,
+                            step=step + 1,
+                            loss=loss_scalar,
+                            target_type="latest",
+                            model=cloud_model,
+                            source_node=src_env,
+                        )
+                    if is_best and not is_upload_in_flight(model=cloud_model, target_type="best"):
                         push_checkpoint_async(
                             file_path=bf_path,
                             step=step + 1,
@@ -570,6 +582,18 @@ def main(args_list=None):
                             model=cloud_model,
                             source_node=src_env,
                         )
+                    if loss_records:
+                        push_remote_loss_history_async(model=cloud_model, records=loss_records[-200:])
+                    push_remote_token_tracker_async(
+                        model=cloud_model,
+                        cumulative_tokens=tokens_seen,
+                        target_tokens=args.target_tokens,
+                        effective_batch_size=eff_global_bs,
+                        step=step + 1,
+                        loss=loss_scalar,
+                        tok_per_sec=0.0,
+                        run_id=run_id,
+                    )
     finally:
         streamer.stop()
         if tokens_seen > session_start_tokens:
