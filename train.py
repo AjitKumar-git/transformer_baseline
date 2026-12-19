@@ -25,12 +25,6 @@ import time
 import zipfile
 from typing import Any, Dict, Optional
 
-import jax
-import jax.numpy as jnp
-from jax import lax
-import numpy as np
-import optax
-
 # Add sibling cerebro_spheroid_v5 repo to sys.path (read-only) for exact tokenizer & data stream parity
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _V5_CANDIDATES = [
@@ -41,6 +35,25 @@ _V5_CANDIDATES = [
 _V5_REPO = next((p for p in _V5_CANDIDATES if os.path.exists(p)), _V5_CANDIDATES[0])
 if os.path.exists(_V5_REPO) and _V5_REPO not in sys.path:
     sys.path.insert(0, _V5_REPO)
+
+# Configure NCCL / XLA environment BEFORE importing jax to prevent dual-T4 clique hangs
+try:
+    import importlib.util as _imp_util
+    _rdv_path = os.path.join(_V5_REPO, "src", "jax", "rendezvous.py")
+    if os.path.exists(_rdv_path):
+        _rdv_spec = _imp_util.spec_from_file_location("baseline_prejax_rendezvous", _rdv_path)
+        if _rdv_spec and _rdv_spec.loader:
+            _rdv_mod = _imp_util.module_from_spec(_rdv_spec)
+            _rdv_spec.loader.exec_module(_rdv_mod)
+            _rdv_mod.configure_multidevice_nccl_env(verbose=False)
+except Exception:
+    pass
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+import numpy as np
+import optax
 
 from config import TransformerConfig, resolve_transformer_preset
 from model import compute_loss, init_params_transformer
@@ -213,6 +226,18 @@ def maybe_load_checkpoint(
 def main(args_list=None):
     args = parse_args(args_list)
     devices = jax.devices()
+    if len(devices) > 1:
+        try:
+            from src.jax.rendezvous import acquire_multidevice_clique_or_fallback
+            rdv = acquire_multidevice_clique_or_fallback(
+                devices,
+                requested_mode="pmap",
+                allow_single_device_fallback=True,
+                verbose=True,
+            )
+            devices = list(rdv["active_devices"])
+        except Exception as e:
+            print(f"⚠️ [Rendezvous] Multi-device barrier check skipped: {e}")
     n_devices = len(devices)
     backend = devices[0].platform.upper()
     dev_kind = str(devices[0].device_kind)
