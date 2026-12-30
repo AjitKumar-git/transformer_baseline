@@ -76,11 +76,13 @@ def parse_args(args_list=None):
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--min_lr", "--min-lr", type=float, default=1.5e-5)
     parser.add_argument("--warmup_steps", "--warmup-steps", type=int, default=2000)
+    parser.add_argument("--resume_warmup_steps", "--resume-warmup-steps", type=int, default=100, help="Linear LR re-warmup steps after resuming bare weights without optimizer state")
     parser.add_argument("--weight_decay", "--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad_clip", "--grad-clip", type=float, default=1.0)
     parser.add_argument("--remat", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--remat_mode", "--remat-mode", type=str, default="full", choices=["attn", "full", "none"], help="Remat granularity: 'full' (fits 15.75GB TPU v5e-1 at BS=16), 'attn' (recompute attention only, needs >32GB HBM at BS=16), 'none'")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bfloat16", "float16", "float32"], help="Compute dtype ('auto' selects float16 on T4/V100/P100 GPUs and bfloat16 on TPU/Ampere+)")
+    parser.add_argument("--opt_dtype", "--opt-dtype", type=str, default="float32", choices=["float32", "bfloat16"], help="Optimizer first-moment dtype (default: float32; use bfloat16 on <=4GB GPUs)")
     parser.add_argument("--dataset_source", "--dataset-source", type=str, default="pretrain", help="Data stream: pretrain, deepweb, deepcode, deepmath, deepsynth")
     _default_save = (
         "/kaggle/working/checkpoints/transformer_baseline"
@@ -128,7 +130,7 @@ def save_checkpoint(
         empty_buf = (np.zeros((0,), dtype=np.int32), np.zeros((0,), dtype=np.int32))
         save_jax_safetensors(host_params, empty_buf, sf_path, meta=meta, bare_bf16=True)
         zip_path = sf_path + ".zip"
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
             zf.write(sf_path, arcname=os.path.basename(sf_path))
         with open(os.path.join(save_dir, f"{preset}_meta.json"), "w") as f:
             json.dump(meta, f, indent=2)
@@ -210,7 +212,8 @@ def maybe_load_checkpoint(
                             with zf.open(sf_members[0]) as src_f, open(sf_path, "wb") as dst_f:
                                 dst_f.write(src_f.read())
                     sf_meta = _read_safetensors_meta(sf_path)
-                    local_step = max(remote_step, int(float(sf_meta.get("step", 0) or 0)))
+                    embedded_step = int(float(sf_meta.get("step", 0) or 0))
+                    local_step = embedded_step if embedded_step > 0 else remote_step
                     local_tokens = int(float(sf_meta.get("tokens", 0) or 0))
                     if local_tokens <= 0:
                         tracker = fetch_remote_token_tracker(model=cloud_model)
@@ -226,16 +229,56 @@ def maybe_load_checkpoint(
     if os.path.exists(sf_path):
         from src.jax.checkpoint import load_raw_checkpoint_dict
         loaded = load_raw_checkpoint_dict(sf_path)
+        src_path = sf_path
     elif os.path.exists(npz_path):
-        loaded = np.load(npz_path)
+        loaded = dict(np.load(npz_path))
+        src_path = npz_path
     else:
         return None, 0, 0
 
+    state_dict = loaded["model_state"] if isinstance(loaded, dict) and isinstance(loaded.get("model_state"), dict) else loaded
+    missing_keys = [k for k in params_template if k not in state_dict]
+    matched_count = len(params_template) - len(missing_keys)
+    if missing_keys:
+        raise RuntimeError(
+            f"Checkpoint {src_path} is missing {len(missing_keys)}/{len(params_template)} parameter keys "
+            f"(matched={matched_count}). First missing: {missing_keys[:5]}. "
+            f"Refusing to silently fall back to random initialization."
+        )
+    print(f"Loaded checkpoint weights: {matched_count}/{len(params_template)} keys from {src_path}")
+
     restored = {
-        k: _to_jnp_dtype(loaded[k], v.dtype) if k in loaded else v
+        k: _to_jnp_dtype(state_dict[k], v.dtype)
         for k, v in params_template.items()
     }
     return restored, local_step, local_tokens
+
+
+def _seed_best_loss(save_dir: str, preset: str, cloud_model: Optional[str] = None, cloud_sync: bool = False) -> float:
+    best_loss = float("inf")
+    best_sf = os.path.join(save_dir, f"{preset}_best.safetensors")
+    if os.path.exists(best_sf):
+        sf_meta = _read_safetensors_meta(best_sf)
+        raw = sf_meta.get("loss")
+        if raw is not None:
+            try:
+                val = float(raw)
+                if math.isfinite(val) and val > 0.0:
+                    best_loss = min(best_loss, val)
+            except (TypeError, ValueError):
+                pass
+    if cloud_sync and cloud_model:
+        try:
+            from src.cloud_sync import check_remote_manifest
+            manifest = check_remote_manifest(model=cloud_model)
+            entry = (manifest.get("manifest") or {}).get(f"{cloud_model}_best") if isinstance(manifest, dict) else None
+            if isinstance(entry, dict) and entry.get("loss") is not None:
+                val = float(entry["loss"])
+                if math.isfinite(val) and val > 0.0:
+                    best_loss = min(best_loss, val)
+        except Exception:
+            pass
+    return best_loss
 
 
 def main(args_list=None):
@@ -347,6 +390,8 @@ def main(args_list=None):
         target_tokens=int(args.target_tokens),
     )
 
+    opt_mu_dtype = jnp.bfloat16 if args.opt_dtype == "bfloat16" else jnp.float32
+    grad_accum_dtype = jnp.bfloat16 if (args.opt_dtype == "bfloat16" and param_dtype == jnp.bfloat16) else jnp.float32
     optimizer = optax.chain(
         optax.clip_by_global_norm(args.grad_clip),
         optax.adamw(
@@ -355,44 +400,53 @@ def main(args_list=None):
             b2=0.95,
             eps=1e-8,
             weight_decay=args.weight_decay,
-            mu_dtype=jnp.float32,
+            mu_dtype=opt_mu_dtype,
         ),
     )
     opt_state = optimizer.init(params)
+    print(f"Optimizer            : AdamW (mu_dtype={opt_mu_dtype}, grad_accum_dtype={grad_accum_dtype})")
 
     eff_remat = args.remat_mode if args.remat else "none"
 
-    def _loss_and_grad(p, q_b, r_b, w_b):
+    use_fp16_scaling = (compute_dtype == jnp.float16)
+    init_loss_scale = jnp.asarray(32768.0 if use_fp16_scaling else 1.0, dtype=jnp.float32)
+
+    def _loss_and_grad(p, q_b, r_b, w_b, loss_scale):
         def _loss(param_dict):
             if compute_dtype != param_dtype:
                 param_dict = {
                     k: (v.astype(compute_dtype) if v.ndim >= 2 else v)
                     for k, v in param_dict.items()
                 }
-            return compute_loss(
+            raw_loss = compute_loss(
                 param_dict, q_b, r_b, cfg,
                 feedback_tokens=None, pad_id=pad_id,
                 remat=eff_remat, target_weights=w_b,
             )
-        return jax.value_and_grad(_loss)(p)
+            return raw_loss * loss_scale if use_fp16_scaling else raw_loss
+        scaled_l, scaled_g = jax.value_and_grad(_loss)(p)
+        if use_fp16_scaling:
+            return scaled_l / loss_scale, scaled_g
+        return scaled_l, scaled_g
 
-    def _accum_loss_and_grad(p, q_acc, r_acc, w_acc):
+    def _accum_loss_and_grad(p, q_acc, r_acc, w_acc, loss_scale):
         """Accumulates loss and gradients over `grad_accum` micro-batches `[G, micro_bs, T]`."""
-        init_grads = jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=jnp.float32), p)
+        init_grads = jax.tree_util.tree_map(lambda x: jnp.zeros_like(x, dtype=grad_accum_dtype), p)
         init_loss = jnp.array(0.0, dtype=jnp.float32)
 
         def _micro_step(carry, xs):
             l_acc, g_acc = carry
             q_m, r_m, w_m = xs
-            l_m, g_m = _loss_and_grad(p, q_m, r_m, w_m)
+            l_m, g_m = _loss_and_grad(p, q_m, r_m, w_m, loss_scale)
             next_l = l_acc + l_m.astype(jnp.float32)
-            next_g = jax.tree_util.tree_map(lambda a, b: a + b.astype(jnp.float32), g_acc, g_m)
+            next_g = jax.tree_util.tree_map(lambda a, b: a + b.astype(grad_accum_dtype), g_acc, g_m)
             return (next_l, next_g), None
 
         (total_l, total_g), _ = lax.scan(_micro_step, (init_loss, init_grads), (q_acc, r_acc, w_acc))
-        inv_g = jnp.asarray(1.0 / float(args.grad_accum), dtype=jnp.float32)
-        mean_l = total_l * inv_g
-        mean_g = jax.tree_util.tree_map(lambda g, pv: (g * inv_g).astype(pv.dtype), total_g, p)
+        inv_g = jnp.asarray(1.0 / float(args.grad_accum), dtype=grad_accum_dtype)
+        inv_scale = jnp.asarray(1.0, dtype=grad_accum_dtype) / jnp.maximum(loss_scale.astype(grad_accum_dtype), 1.0)
+        mean_l = total_l * jnp.asarray(1.0 / float(args.grad_accum), dtype=jnp.float32)
+        mean_g = jax.tree_util.tree_map(lambda g, pv: (g * inv_g * inv_scale).astype(pv.dtype), total_g, p)
         return mean_l, mean_g
 
     def _safe_opt_step(p, opt_s, grads, loss_val, cur_lr):
@@ -403,7 +457,7 @@ def main(args_list=None):
         cand_p = optax.apply_updates(p, updates)
         safe_p = jax.tree_util.tree_map(lambda np_, op_: jnp.where(is_valid, np_, op_), cand_p, p)
         safe_opt_s = jax.tree_util.tree_map(lambda ns_, os_: jnp.where(is_valid, ns_, os_), next_opt_s, opt_s)
-        return safe_p, safe_opt_s, loss_val
+        return safe_p, safe_opt_s, loss_val, is_valid
 
     if n_devices > 1:
         from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -419,9 +473,9 @@ def main(args_list=None):
         opt_state = jax.device_put(opt_state, _rep_sharding)
 
         @partial(jax.jit, donate_argnums=(0, 1))
-        def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
-            def _local_step(p_loc, opt_loc, q_loc, r_loc, w_loc, lr_loc):
-                loss_val, grads = _accum_loss_and_grad(p_loc, q_loc[0], r_loc[0], w_loc[0])
+        def train_step(p, opt_s, q_b, r_b, w_b, cur_lr, loss_scale):
+            def _local_step(p_loc, opt_loc, q_loc, r_loc, w_loc, lr_loc, ls_loc):
+                loss_val, grads = _accum_loss_and_grad(p_loc, q_loc[0], r_loc[0], w_loc[0], ls_loc)
                 loss_val = jax.lax.pmean(loss_val, axis_name="data")
                 grads = jax.lax.pmean(grads, axis_name="data")
                 return _safe_opt_step(p_loc, opt_loc, grads, loss_val, lr_loc)
@@ -429,14 +483,14 @@ def main(args_list=None):
             return _shard_map(
                 _local_step,
                 mesh=_spmd_mesh,
-                in_specs=(P(), P(), P("data"), P("data"), P("data"), P()),
-                out_specs=(P(), P(), P()),
+                in_specs=(P(), P(), P("data"), P("data"), P("data"), P(), P()),
+                out_specs=(P(), P(), P(), P()),
                 check_vma=False,
-            )(p, opt_s, q_b, r_b, w_b, cur_lr)
+            )(p, opt_s, q_b, r_b, w_b, cur_lr, loss_scale)
     else:
         @partial(jax.jit, donate_argnums=(0, 1))
-        def train_step(p, opt_s, q_b, r_b, w_b, cur_lr):
-            loss_val, grads = _accum_loss_and_grad(p, q_b, r_b, w_b)
+        def train_step(p, opt_s, q_b, r_b, w_b, cur_lr, loss_scale):
+            loss_val, grads = _accum_loss_and_grad(p, q_b, r_b, w_b, loss_scale)
             return _safe_opt_step(p, opt_s, grads, loss_val, cur_lr)
 
     t0 = None
@@ -446,8 +500,10 @@ def main(args_list=None):
     history_path = os.path.join(args.save_dir, f"{args.preset}_loss_history.jsonl")
     os.makedirs(args.save_dir, exist_ok=True)
     last_loss_scalar = 0.0
-    best_loss = float("inf")
     cloud_model = args.cloud_model or args.preset
+    best_loss = _seed_best_loss(args.save_dir, args.preset, cloud_model=cloud_model, cloud_sync=args.cloud_sync) if args.resume else float("inf")
+    if math.isfinite(best_loss):
+        print(f"Seeded best_loss     : {best_loss:.6f}")
     run_id = f"{cloud_model}_{int(time.time())}"
     loss_records = []
     last_cloud_save_time = time.time()
@@ -472,6 +528,12 @@ def main(args_list=None):
     else:
         _has_cloud_sync = False
 
+    loss_scale = float(init_loss_scale)
+    good_fp16_steps = 0
+    resume_warmup = max(0, int(args.resume_warmup_steps)) if start_step > 0 else 0
+    if resume_warmup > 0:
+        print(f"Resume LR Re-Warmup  : Linear ramp over {resume_warmup} steps (bare weights without opt_state)")
+
     try:
         for step in range(start_step, args.total_steps):
             if args.max_hours is not None and t0 is not None and (time.time() - t0) / 3600.0 >= args.max_hours:
@@ -480,6 +542,8 @@ def main(args_list=None):
 
             step_ref[0] = step
             cur_lr = get_cosine_lr(step, args.total_steps, args.warmup_steps, args.lr, args.min_lr)
+            if resume_warmup > 0 and (step - start_step) < resume_warmup:
+                cur_lr *= float(step - start_step + 1) / float(resume_warmup)
             t_data0 = time.time()
             q_list, r_list, w_list = [], [], []
             step_tokens = 0
@@ -501,12 +565,13 @@ def main(args_list=None):
                 r_b = jax.device_put(r_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1).astype(np.int32), _dp_sharding)
                 w_b = jax.device_put(w_np.reshape(args.grad_accum, n_devices, args.batch_size, -1).swapaxes(0, 1).astype(np.float32), _dp_sharding)
                 lr_arg = jax.device_put(jnp.asarray(cur_lr, dtype=jnp.float32), _rep_sharding)
-                params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, lr_arg)
+                ls_arg = jax.device_put(jnp.asarray(loss_scale, dtype=jnp.float32), _rep_sharding)
+                params, opt_state, loss_val, is_valid = train_step(params, opt_state, q_b, r_b, w_b, lr_arg, ls_arg)
             else:
                 q_b = jnp.asarray(q_np, dtype=jnp.int32)
                 r_b = jnp.asarray(r_np, dtype=jnp.int32)
                 w_b = jnp.asarray(w_np, dtype=jnp.float32)
-                params, opt_state, loss_val = train_step(params, opt_state, q_b, r_b, w_b, cur_lr)
+                params, opt_state, loss_val, is_valid = train_step(params, opt_state, q_b, r_b, w_b, cur_lr, jnp.asarray(loss_scale, dtype=jnp.float32))
 
             # Only block host on device sync at log/save intervals so XLA pipelines async steps
             now_chk = time.time()
@@ -519,6 +584,16 @@ def main(args_list=None):
             need_save = time_due or (args.save_every > 0 and step > start_step and step % args.save_every == 0)
             if need_log or need_save:
                 loss_scalar = float(loss_val)
+                valid_step = bool(is_valid)
+                if use_fp16_scaling:
+                    if not valid_step:
+                        loss_scale = max(1.0, loss_scale * 0.5)
+                        good_fp16_steps = 0
+                    else:
+                        good_fp16_steps += 1
+                        if good_fp16_steps >= 200:
+                            loss_scale = min(65536.0, loss_scale * 2.0)
+                            good_fp16_steps = 0
                 last_loss_scalar = loss_scalar
                 step_ms = (time.time() - t_step0) * 1000.0
             else:
@@ -568,7 +643,7 @@ def main(args_list=None):
                 last_cloud_save_time = time.time()
                 meta_dict = {"step": step + 1, "loss": loss_scalar, "tokens": tokens_seen, "preset": args.preset, "model": cloud_model}
                 sf_path = save_checkpoint(args.save_dir, args.preset, params, meta_dict, n_devices=n_devices, slot="latest")
-                is_best = loss_scalar < best_loss
+                is_best = math.isfinite(loss_scalar) and loss_scalar > 0.0 and loss_scalar < best_loss
                 if is_best:
                     best_loss = loss_scalar
                     bf_path = save_checkpoint(args.save_dir, args.preset, params, meta_dict, n_devices=n_devices, slot="best")

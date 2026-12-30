@@ -116,3 +116,32 @@ def test_config_inference_from_state_dict():
     assert inferred.num_layers == cfg.num_layers
     assert inferred.intermediate_dim == cfg.intermediate_dim
     assert inferred.use_tied_embeddings is True
+
+
+def test_safetensors_checkpoint_resume_roundtrip(tmp_path):
+    """Verifies save_checkpoint -> maybe_load_checkpoint unwraps model_state and restores exact weights."""
+    import train as tb_train
+
+    cfg = TransformerConfig(**TRANSFORMER_PRESETS["llama_test"])
+    params_orig = init_params_transformer(jax.random.PRNGKey(123), cfg)
+    params_tmpl = init_params_transformer(jax.random.PRNGKey(999), cfg)
+
+    meta = {"step": 42, "loss": 3.14, "tokens": 123456, "preset": "llama_test", "model": "llama_test"}
+    tb_train.save_checkpoint(str(tmp_path), "llama_test", params_orig, meta, n_devices=1, slot="latest")
+    tb_train.save_checkpoint(str(tmp_path), "llama_test", params_orig, meta, n_devices=1, slot="best")
+
+    restored, step, tokens = tb_train.maybe_load_checkpoint(str(tmp_path), "llama_test", params_tmpl, cloud_sync=False)
+    assert restored is not None
+    assert step == 42
+    assert tokens == 123456
+    for k in params_orig:
+        # 2D+ weights are saved in bfloat16; verify restored weights match orig and NOT random template
+        orig_arr = np.asarray(params_orig[k].astype(jnp.bfloat16) if params_orig[k].ndim >= 2 else params_orig[k], dtype=np.float32)
+        rest_arr = np.asarray(restored[k], dtype=np.float32)
+        tmpl_arr = np.asarray(params_tmpl[k], dtype=np.float32)
+        assert np.allclose(rest_arr, orig_arr, atol=1e-4, rtol=1e-3), f"Mismatch restoring {k}"
+        if orig_arr.size > 16 and not np.allclose(orig_arr, tmpl_arr):
+            assert not np.allclose(rest_arr, tmpl_arr), f"Key {k} stayed at random template!"
+
+    seeded_best = tb_train._seed_best_loss(str(tmp_path), "llama_test", cloud_sync=False)
+    assert abs(seeded_best - 3.14) < 1e-4
